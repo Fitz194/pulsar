@@ -91,7 +91,9 @@ players. First to 9 wins.
 | Move | W / S | ↑ / ↓ |
 | Start | 1 (or Enter) | 2 |
 
-Esc quits. `--scale 4` gives a bigger window, and `--mute` turns the sound off.
+Esc quits. The window can be resized (or start bigger with `--scale 3`), and `--mute`
+turns the sound off. Maia's window uses winit, so it works on Wayland desktops (like
+Pop!_OS's COSMIC) as well as X11.
 
 In one-player mode, **core 0** runs the game and **core 1** is your opponent: it runs
 its own loop, reads the ball's position from shared memory and steers the right-hand
