@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use pulsar_asm::{assemble, Image};
 use pulsar_core::disasm::{disassemble, reg_name};
-use pulsar_core::{CoreState, Machine, CLOCK_HZ};
+use pulsar_core::{CoreState, Machine};
 
 const USAGE: &str = "\
 Pulsar D debugger
@@ -124,8 +124,9 @@ fn run(image: &Image, max_ticks: u64) -> ExitCode {
 }
 
 fn summary(m: &Machine, elapsed: f64) {
-    let chip_time = m.ticks as f64 / CLOCK_HZ as f64;
+    let chip_time = m.seconds();
     let mhz = m.ticks as f64 / elapsed.max(1e-9) / 1e6;
+    let real_time = mhz * 1e6 / m.clock_hz as f64 * 100.0;
     eprintln!();
     eprintln!("── Pulsar D stopped after {} ticks ──", m.ticks);
     for c in &m.cores {
@@ -140,7 +141,7 @@ fn summary(m: &Machine, elapsed: f64) {
         "   {:.3} ms of chip time; emulated at {:.0} MHz ({:.0}% of real time); {:.1} °C",
         chip_time * 1e3,
         mhz,
-        mhz,
+        real_time,
         m.thermal.temp_c
     );
     if m.thermal.throttle_events > 0 {
@@ -368,8 +369,9 @@ fn debug(image: &Image, source: &str) -> ExitCode {
             "i" | "info" => {
                 println!("ticks:            {}", m.ticks);
                 println!(
-                    "chip time:        {:.6} s at 100 MHz",
-                    m.ticks as f64 / CLOCK_HZ as f64
+                    "chip time:        {:.6} s at {} MHz",
+                    m.seconds(),
+                    m.clock_hz / 1_000_000
                 );
                 println!(
                     "temperature:      {:.1} °C, {:.0} W{}; throttled {} times ({} ticks lost)",

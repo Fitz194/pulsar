@@ -36,7 +36,14 @@ jobs:
         run: |
           cargo run --release -q -p maia -- examples/pong.s --headless --frames 900 \
             --input "130:1" --screenshot pong.png --screenshots 80,330
+      - name: Play the shooter headless
+        run: |
+          cargo run --release -q -p maia -- examples/shooter.s --headless --frames 900 \
+            --input "130:1,140-900:space,300-420:a,480-600:d" \
+            --screenshot shooter.png --screenshots 40,400
       - uses: actions/upload-artifact@v4
         with:
-          name: pong-screenshots
-          path: pong*.png
+          name: screenshots
+          path: |
+            pong*.png
+            shooter*.png

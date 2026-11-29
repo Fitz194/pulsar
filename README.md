@@ -9,8 +9,9 @@ with its own L1 and 1 MiB L2 caches. It has interrupts and packed SIMD maths, an
 even throttles itself when it gets too hot.
 
 **Maia** is the games system built around it: a Pulsar D plus a video chip with a
-blitter, a four-voice sound chip and two gamepads. Its first game is **Pong**, written
-entirely in Pulsar assembly.
+blitter and hardware sprites, a four-voice sound chip and two gamepads. It has two
+games so far, both written entirely in Pulsar assembly: **Pong**, and a space shooter,
+**Aethori: The Varek Assault**.
 
 ```
   ┌───────────────────────── Maia ─────────────────────────────┐
@@ -23,7 +24,7 @@ entirely in Pulsar assembly.
   │  └═════════╧══════ front-side bus ═════════╧═══════════┘   │
   │      │            │              │           │             │
   │  512 MiB RAM   video chip    sound chip    input           │
-  │               640×360, blitter  4 voices   2 gamepads      │
+  │            640×360, sprites   4 voices   2 gamepads        │
   └────────────────────────────────────────────────────────────┘
 ```
 
@@ -39,24 +40,48 @@ entirely in Pulsar assembly.
 
 The full architecture is in **[SPEC.md](SPEC.md)**.
 
-## Play Pong
+## Getting started
 
 You'll need Rust ([rustup.rs](https://rustup.rs)). For sound on Linux you also need
 the ALSA headers:
 
 ```sh
 sudo apt install libasound2-dev pkg-config     # Pop!_OS, Ubuntu, Debian
-```
-
-Then:
-
-```sh
 git clone https://github.com/Fitz194/pulsar.git
 cd pulsar
-cargo run --release -p maia -- examples/pong.s
 ```
 
 (No ALSA? Add `--no-default-features` after `-p maia` to build without sound.)
+
+## Play Aethori: The Varek Assault
+
+```sh
+cargo run --release -p maia -- examples/shooter.s
+```
+
+The Varek have come in force, and they only know how to attack: they dive straight at
+you, ram you, and never retreat. Hold the line through four waves and the Varek heavy
+that follows. Ilith, the ship's mind, keeps you company over the comms.
+
+| | Keys |
+|---|---|
+| Move | W A S D or the arrow keys |
+| Fire | Space |
+| Launch | 1 or Space |
+
+Shoot down a ravager and it may drop a captured Varek **power cell**, which gives you
+twin cannons for 15 seconds. Ships you catch mid-dive score double.
+
+Here **core 0** flies your side (the fighter, shots, collisions, waves, Ilith and all
+the drawing) while **core 1 is the Varek**: it sways the formation, picks ships to dive
+at you, aims their plasma and flies the heavy. Every ship, shot and explosion is a
+hardware sprite; the starfield is drawn into the framebuffer.
+
+## Play Pong
+
+```sh
+cargo run --release -p maia -- examples/pong.s
+```
 
 On the title screen press **1** to play against the computer, or **2** for two
 players. First to 9 wins.
@@ -72,6 +97,18 @@ In one-player mode, **core 0** runs the game and **core 1** is your opponent: it
 its own loop, reads the ball's position from shared memory and steers the right-hand
 paddle. Both cores sleep with `wfi` between frames, so Pong uses only a few percent
 of the chip. The window title shows the load and the chip's temperature.
+
+### Better cooling (and overclocking)
+
+The Pulsar D models heat like a real Pentium D, and throttles itself above 95 °C. Fit
+the AIO liquid cooler and you can overclock it:
+
+```sh
+cargo run --release -p maia -- examples/shooter.s --cooler aio --clock 150
+```
+
+The window title shows the clock, the chip's load and its temperature. (Neither game
+comes anywhere near throttling, but a program that keeps both cores busy will.)
 
 ### All the controls
 
@@ -105,7 +142,8 @@ These run in the terminal with the debugger (below):
 | [`cpuid.s`](examples/cpuid.s) | Asking the chip who it is (`PULSAR D`, model `0x0505`) |
 | [`dual_core.s`](examples/dual_core.s) | Both cores splitting a job and combining results with compare-and-swap |
 | [`interrupts.s`](examples/interrupts.s) | A timer interrupt every 10 ms, with a handler and `iret` |
-| [`pong.s`](examples/pong.s) | The game (run it with Maia) |
+| [`pong.s`](examples/pong.s) | Pong (run it with Maia) |
+| [`shooter.s`](examples/shooter.s) | Aethori: The Varek Assault (run it with Maia) |
 
 ## The debugger
 
@@ -157,7 +195,13 @@ start:
 * Pseudo-instructions: `li`, `la`, `mov`, `neg`, `j`, `call`, `ret`, `jr`, `beqz`,
   `bnez`, `bgt`, `ble`, `push`, `pop`.
 * Directives: `.equ`, `.org`, `.align`, `.byte`, `.half`, `.word`, `.dword`,
-  `.ascii`, `.asciz`, `.space`.
+  `.ascii`, `.asciz`, `.space`, and `.pixels` for sprite art you can read:
+
+```asm
+fighter:
+    .pixels ".......44......."     ; "." is transparent,
+    .pixels "......3443......"     ; hex digits are colours 1-15
+```
 
 A minimal Maia game loop:
 
@@ -190,7 +234,9 @@ SPEC.md             the architecture specification
 cargo test
 ```
 
-The Pong tests boot the game on a headless Maia and play it with a scripted player
-that reads the ball's position from the console's RAM. They check that a good player
-can beat the computer, that two-player mode and rematches work, and that the game
-sleeps between frames.
+The game tests boot each game on a headless Maia and play it with a scripted player
+that reads the game's state straight out of the console's RAM. For Pong they check
+that a good player can beat the computer and that two-player mode works. For the
+shooter, a pilot lines up under the Varek and dodges their plasma; the tests check how
+far it gets, and that with infinite lives the whole campaign, heavy included, can be
+won.

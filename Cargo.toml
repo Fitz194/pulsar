@@ -12,3 +12,7 @@ repository = "https://github.com/Fitz194/pulsar"
 debug = 1
 lto = "thin"
 codegen-units = 1
+
+# The game tests play minutes of console time; optimise them a little.
+[profile.test]
+opt-level = 2

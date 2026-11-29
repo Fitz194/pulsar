@@ -8,7 +8,28 @@
 //!   far quicker than drawing pixel by pixel with the CPU. Like a real blitter
 //!   it shares the front-side bus, so big blits briefly slow the CPU's RAM
 //!   accesses.
+//! * **Sprites** float on top of the framebuffer without touching it: the chip
+//!   reads a table of up to 256 sprites from RAM every frame and draws each
+//!   16×16 tile (optionally flipped or doubled in size) over the picture.
+//!   Games draw the background once into the framebuffer and just move sprites.
 //! * 60 times a second the chip finishes a frame and raises the VBLANK interrupt.
+//!
+//! ## Sprites
+//!
+//! The **sprite sheet** (`SPR_SHEET`) holds 16×16 tiles of 8-bit pixels, 256
+//! bytes each, one after another. Pixel value 0 is transparent.
+//!
+//! The **sprite table** (`SPR_TABLE`) holds `SPR_COUNT` entries of 8 bytes:
+//!
+//! | Bytes | Field |
+//! |---|---|
+//! | 0–1 | x, signed (may be partly off-screen) |
+//! | 2–3 | y, signed |
+//! | 4–5 | tile number |
+//! | 6 | flags: bit 0 visible, bit 1 flip horizontally, bit 2 flip vertically, bit 3 double size (32×32) |
+//! | 7 | palette offset, added to every non-transparent pixel (for recolouring and hit flashes) |
+//!
+//! Later entries are drawn on top of earlier ones.
 
 use crate::VIDEO_BASE;
 
@@ -47,8 +68,26 @@ pub mod reg {
     pub const BLT_STRIDE: u64 = 0x70;
     /// Blitter: writing a command here runs it immediately.
     pub const BLT_CMD: u64 = 0x78;
+    /// RAM address of the sprite table.
+    pub const SPR_TABLE: u64 = 0x80;
+    /// Number of sprite table entries to draw (0–256).
+    pub const SPR_COUNT: u64 = 0x88;
+    /// RAM address of the sprite sheet (16×16 tiles, 256 bytes each).
+    pub const SPR_SHEET: u64 = 0x90;
     /// Start of the palette: 256 entries of 32-bit 0x00RRGGBB.
     pub const PALETTE: u64 = 0x400;
+}
+
+/// Sprite flag bits (byte 6 of a sprite table entry).
+pub mod sprite {
+    pub const VISIBLE: u8 = 1 << 0;
+    pub const FLIP_X: u8 = 1 << 1;
+    pub const FLIP_Y: u8 = 1 << 2;
+    pub const DOUBLE: u8 = 1 << 3;
+    /// Most entries the table can have.
+    pub const MAX: u64 = 256;
+    /// Sprite tiles are 16×16 pixels.
+    pub const SIZE: usize = 16;
 }
 
 /// Blitter commands, written to [`reg::BLT_CMD`].
@@ -94,6 +133,9 @@ pub struct Video {
     blt_color: u8,
     blt_src: u64,
     blt_stride: u64,
+    pub spr_table: u64,
+    pub spr_count: u64,
+    pub spr_sheet: u64,
     /// Blitter commands run so far.
     pub blits: u64,
     /// Pixels written by the blitter so far.
@@ -119,6 +161,9 @@ impl Video {
             blt_color: 0,
             blt_src: 0,
             blt_stride: 0,
+            spr_table: 0,
+            spr_count: 0,
+            spr_sheet: 0,
             blits: 0,
             blit_pixels: 0,
         }
@@ -131,6 +176,9 @@ impl Video {
             reg::FRAME => self.frame,
             reg::WIDTH => WIDTH as u64,
             reg::HEIGHT => HEIGHT as u64,
+            reg::SPR_TABLE => self.spr_table,
+            reg::SPR_COUNT => self.spr_count,
+            reg::SPR_SHEET => self.spr_sheet,
             o if (reg::PALETTE..reg::PALETTE + 0x400).contains(&o) => {
                 let mut bytes = [0u8; 8];
                 for (k, b) in bytes.iter_mut().enumerate().take(size as usize) {
@@ -158,6 +206,9 @@ impl Video {
             reg::BLT_SRC => self.blt_src = value,
             reg::BLT_STRIDE => self.blt_stride = value,
             reg::BLT_CMD => return self.blit(value, ram),
+            reg::SPR_TABLE => self.spr_table = value,
+            reg::SPR_COUNT => self.spr_count = value.min(sprite::MAX),
+            reg::SPR_SHEET => self.spr_sheet = value,
             o if (reg::PALETTE..reg::PALETTE + 0x400).contains(&o) => {
                 for k in 0..size as u64 {
                     let at = (o - reg::PALETTE + k) as usize;
@@ -217,7 +268,8 @@ impl Video {
         written
     }
 
-    /// Converts the framebuffer to 0x00RRGGBB pixels for display.
+    /// Converts the framebuffer to 0x00RRGGBB pixels for display, then draws
+    /// the sprites on top.
     pub fn render(&self, ram: &[u8], out: &mut [u32]) {
         let fb = self.fb_base as usize;
         match ram.get(fb..fb + FB_BYTES) {
@@ -227,6 +279,53 @@ impl Video {
                 }
             }
             None => out.fill(0),
+        }
+        self.draw_sprites(ram, out);
+    }
+
+    fn draw_sprites(&self, ram: &[u8], out: &mut [u32]) {
+        const S: usize = sprite::SIZE;
+        for n in 0..self.spr_count as usize {
+            let at = self.spr_table as usize + n * 8;
+            let Some(e) = ram.get(at..at + 8) else { break };
+            let flags = e[6];
+            if flags & sprite::VISIBLE == 0 {
+                continue;
+            }
+            let x = i16::from_le_bytes([e[0], e[1]]) as i64;
+            let y = i16::from_le_bytes([e[2], e[3]]) as i64;
+            let tile = u16::from_le_bytes([e[4], e[5]]) as usize;
+            let pal_offset = e[7];
+            let src = self.spr_sheet as usize + tile * S * S;
+            let Some(pixels) = ram.get(src..src + S * S) else {
+                continue;
+            };
+            let scale = if flags & sprite::DOUBLE != 0 { 2 } else { 1 };
+            for dy in 0..(S * scale) as i64 {
+                let sy = y + dy;
+                if !(0..HEIGHT as i64).contains(&sy) {
+                    continue;
+                }
+                let mut ty = dy as usize / scale;
+                if flags & sprite::FLIP_Y != 0 {
+                    ty = S - 1 - ty;
+                }
+                for dx in 0..(S * scale) as i64 {
+                    let sx = x + dx;
+                    if !(0..WIDTH as i64).contains(&sx) {
+                        continue;
+                    }
+                    let mut tx = dx as usize / scale;
+                    if flags & sprite::FLIP_X != 0 {
+                        tx = S - 1 - tx;
+                    }
+                    let p = pixels[ty * S + tx];
+                    if p != 0 {
+                        out[sy as usize * WIDTH + sx as usize] =
+                            self.palette[p.wrapping_add(pal_offset) as usize];
+                    }
+                }
+            }
         }
     }
 }
@@ -286,6 +385,52 @@ mod tests {
         assert_eq!(px(&ram, 10, 20), 1);
         assert_eq!(px(&ram, 11, 20), 9, "colour 0 is transparent");
         assert_eq!(px(&ram, 11, 21), 3);
+    }
+
+    #[test]
+    fn sprites_draw_over_the_framebuffer() {
+        let (mut v, mut ram) = setup();
+        let (sheet, table) = (0x1000usize, 0x2000usize);
+        // Tile 1: a single pixel of colour 5 in the top-left corner.
+        ram[sheet + 256] = 5;
+        let entry = |x: i16, y: i16, tile: u16, flags: u8, pal: u8| {
+            let mut e = [0u8; 8];
+            e[0..2].copy_from_slice(&x.to_le_bytes());
+            e[2..4].copy_from_slice(&y.to_le_bytes());
+            e[4..6].copy_from_slice(&tile.to_le_bytes());
+            e[6] = flags;
+            e[7] = pal;
+            e
+        };
+        ram[table..table + 8].copy_from_slice(&entry(10, 20, 1, sprite::VISIBLE, 0));
+        ram[table + 8..table + 16].copy_from_slice(&entry(
+            100,
+            50,
+            1,
+            sprite::VISIBLE | sprite::FLIP_X | sprite::DOUBLE,
+            2,
+        ));
+        ram[table + 16..table + 24].copy_from_slice(&entry(-3, 0, 1, 0, 0)); // hidden
+        ram[table + 24..table + 32].copy_from_slice(&entry(-1, -1, 1, sprite::VISIBLE, 0)); // off-screen corner
+        v.write(reg::SPR_SHEET, 8, sheet as u64, &mut ram);
+        v.write(reg::SPR_TABLE, 8, table as u64, &mut ram);
+        v.write(reg::SPR_COUNT, 8, 4, &mut ram);
+        ram[DEFAULT_FB_BASE as usize + 20 * WIDTH + 11] = 9; // background pixel
+
+        let mut out = vec![0u32; FB_BYTES];
+        v.render(&ram, &mut out);
+        let at = |x: usize, y: usize| out[y * WIDTH + x];
+        assert_eq!(at(10, 20), v.palette[5]);
+        assert_eq!(
+            at(11, 20),
+            v.palette[9],
+            "transparent pixels show the background"
+        );
+        // Flipped and doubled: the pixel lands at the right edge, 2×2, recoloured.
+        assert_eq!(at(130, 50), v.palette[7]);
+        assert_eq!(at(131, 51), v.palette[7]);
+        assert_eq!(at(100, 50), 0);
+        assert_eq!(at(0, 0), 0, "hidden and off-screen sprites draw nothing");
     }
 
     #[test]

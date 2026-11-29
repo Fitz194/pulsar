@@ -49,7 +49,16 @@
 //! ## Directives
 //!
 //! `.org addr`, `.align n`, `.equ NAME, value`, `.byte`, `.half`, `.word`,
-//! `.dword`, `.ascii "text"`, `.asciz "text"`, `.space n`.
+//! `.dword`, `.ascii "text"`, `.asciz "text"`, `.space n`, and
+//! `.pixels "...."` for pixel art: one byte per character, `.` for 0
+//! (transparent) and a hex digit `0`–`f` for colours 0–15. Spaces are ignored,
+//! so a 16×16 sprite is 16 `.pixels` lines of 16 characters:
+//!
+//! ```text
+//! ship:
+//!     .pixels "......4444......"
+//!     .pixels ".....255552....."
+//! ```
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -311,6 +320,23 @@ fn parse_string(line: usize, s: &str) -> Result<Vec<u8>, AsmError> {
         out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
     }
     Ok(out)
+}
+
+/// Decodes a `.pixels` string: `.` is 0, hex digits are 0–15, spaces skipped.
+fn parse_pixels(line: usize, s: &str) -> Result<Vec<u8>, AsmError> {
+    let text = parse_string(line, s)?;
+    text.iter()
+        .filter(|&&c| c != b' ')
+        .map(|&c| match c {
+            b'.' => Ok(0),
+            c => (c as char).to_digit(16).map(|d| d as u8).ok_or_else(|| {
+                err(
+                    line,
+                    format!("`{}` isn't a pixel: use . or 0-9 a-f", c as char),
+                )
+            }),
+        })
+        .collect()
 }
 
 /// Symbols visible to the expression evaluator.
@@ -629,6 +655,10 @@ fn pass1(stmts: &[Stmt], base: u64) -> Result<Layout, AsmError> {
                 expect_args(line, op, &s.args, 1)?;
                 parse_string(line, &s.args[0])?.len() as u64 + (op == ".asciz") as u64
             }
+            ".pixels" => {
+                expect_args(line, op, &s.args, 1)?;
+                parse_pixels(line, &s.args[0])?.len() as u64
+            }
             "li" => {
                 expect_args(line, op, &s.args, 2)?;
                 let rd = reg(line, &s.args[0])?;
@@ -897,6 +927,7 @@ fn pass2(stmts: &[Stmt], layout: Layout, base: u64) -> Result<Image, AsmError> {
             ".half" => emit_values(2)?,
             ".word" => emit_values(4)?,
             ".dword" => emit_values(8)?,
+            ".pixels" => bytes.extend(parse_pixels(line, &s.args[0])?),
             ".ascii" | ".asciz" => {
                 bytes.extend(parse_string(line, &s.args[0])?);
                 if op == ".asciz" {
@@ -1050,6 +1081,16 @@ mod tests {
                 "padd.b r1, r2, r3",
             ]
         );
+    }
+
+    #[test]
+    fn pixel_art() {
+        let img = assemble("art: .pixels \"..1f a.\"\n.pixels \"9\"\n").unwrap();
+        assert_eq!(img.bytes, [0, 0, 1, 15, 10, 0, 9]);
+        assert!(assemble(".pixels \"..x.\"")
+            .unwrap_err()
+            .message
+            .contains("isn't a pixel"));
     }
 
     #[test]

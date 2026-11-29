@@ -29,6 +29,8 @@ pub struct Bus {
     ram: Vec<u8>,
     /// The current tick, kept up to date by the machine.
     pub now: u64,
+    /// The clock speed in Hz (reported by `cpuid`).
+    pub clock_hz: u64,
     /// Bytes written to `CONSOLE_OUT` that the host hasn't collected yet.
     pub console: Vec<u8>,
     /// Set when software writes to `CORE1_START`; the machine picks it up.
@@ -61,6 +63,7 @@ impl Bus {
         Bus {
             ram: vec![0; ram_bytes],
             now: 0,
+            clock_hz: crate::CLOCK_HZ,
             console: Vec::new(),
             core1_start: None,
             pending: [0; NUM_CORES],

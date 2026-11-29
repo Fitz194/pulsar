@@ -332,11 +332,35 @@ can change until the next VBLANK or timer event, so the emulator skips straight 
 | `0x068` | `BLT_SRC` | w | Source pixels in RAM, for copies |
 | `0x070` | `BLT_STRIDE` | w | Bytes per source row, for copies |
 | `0x078` | `BLT_CMD` | w | Run a command: 1 fill, 2 copy (colour 0 transparent), 3 copy opaque |
+| `0x080` | `SPR_TABLE` | r/w | RAM address of the sprite table |
+| `0x088` | `SPR_COUNT` | r/w | Number of sprite table entries to draw (0–256) |
+| `0x090` | `SPR_SHEET` | r/w | RAM address of the sprite sheet |
 | `0x400`–`0x7FF` | `PALETTE` | r/w | 256 entries of 32-bit `0x00RRGGBB` |
 
 **The blitter** runs a whole rectangle operation as soon as `BLT_CMD` is written,
 clipped to the screen. Its writes occupy the front-side bus (8 bytes per tick), so a
 big blit briefly slows the cores' RAM accesses.
+
+### Sprites
+
+Sprites are drawn on top of the framebuffer as the picture goes out, without changing
+it, so a game can draw its background once and simply move sprites around.
+
+* **Sprite sheet:** 16×16 tiles of 8-bit pixels, 256 bytes each, back to back from
+  `SPR_SHEET`. Pixel value 0 is transparent.
+* **Sprite table:** `SPR_COUNT` entries of 8 bytes from `SPR_TABLE`. Later entries are
+  drawn on top of earlier ones.
+
+| Bytes | Field |
+|---|---|
+| 0–1 | x, signed (may be partly off-screen) |
+| 2–3 | y, signed |
+| 4–5 | Tile number |
+| 6 | Flags: bit 0 visible, bit 1 flip horizontally, bit 2 flip vertically, bit 3 double size (32×32) |
+| 7 | Palette offset, added to every non-transparent pixel (for recolouring and hit flashes) |
+
+Big objects are built from several sprites: the shooter's Varek heavy is four doubled
+tiles, and its right half is its left half flipped.
 
 ## 11. Sound chip
 
@@ -389,6 +413,28 @@ idle cores around 50 °C.
 | `0xF000_4000` | Temperature in hundredths of a °C |
 | `0xF000_4008` | 1 while throttling |
 
+### Coolers and overclocking
+
+The machine can be built with a different cooler and clock speed (`Config` in
+`pulsar-core`, or `maia --cooler aio --clock 150`):
+
+| Cooler | Thermal resistance | Heat capacity |
+|---|---|---|
+| Stock heatsink | 0.55 °C/W | 5.5 J/°C |
+| AIO liquid cooler | 0.20 °C/W | 40 J/°C |
+
+Overclocking raises the clock above 100 MHz (frames stay at 60 Hz, so the chip gets
+more ticks per frame). Real chips need more voltage to go faster, so a busy core's
+power grows faster than the clock: `55 W × (f / 100 MHz)^1.5`. With both cores flat out:
+
+| | Stock | AIO |
+|---|---|---|
+| 100 MHz | ~102 °C: throttles | ~59 °C |
+| 150 MHz | throttles hard | ~78 °C |
+| 200 MHz | throttles hard | ~100 °C: throttles |
+
+`cpuid` leaf 4 reports the actual clock speed.
+
 ## 14. Roadmap
 
 Done:
@@ -398,13 +444,14 @@ Done:
 * Interrupts, `wfi`, timer
 * Thermal model with throttling
 * SIMD (packed integer)
-* Video chip with blitter, sound chip, input
-* The Maia console, and Pong
+* Video chip with blitter and sprites, sound chip, input
+* Cooler choice (stock or AIO) and overclocking
+* The Maia console, Pong, and *Aethori: The Varek Assault*
 
 Ideas for later:
 
 * A graphical debugger showing registers, caches and bus traffic live
-* Sprite and tile hardware, or a second blitter mode for scaling
+* Tilemaps for scrolling backgrounds
 * A threaded dual-core mode (faster, but no longer step-for-step repeatable)
 * Faults that call a handler instead of stopping the core
 * More games

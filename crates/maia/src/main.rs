@@ -8,6 +8,7 @@
 //! maia examples/pong.s                 play
 //! maia examples/pong.s --scale 4       bigger window (1, 2 or 4)
 //! maia examples/pong.s --headless --frames 300 --screenshot shot.png
+//! maia examples/shooter.s --cooler aio --clock 150   overclocked, liquid cooled
 //! ```
 //!
 //! ## Controls
@@ -32,7 +33,7 @@ use std::time::Instant;
 use minifb::{Key, Scale, ScaleMode, Window, WindowOptions};
 use pulsar_core::sound::SAMPLE_RATE;
 use pulsar_core::video::{FB_BYTES, HEIGHT, WIDTH};
-use pulsar_core::{button, CoreState, Machine, CLOCK_HZ, RESET_VECTOR, TICKS_PER_FRAME};
+use pulsar_core::{button, Config, Cooler, CoreState, Machine, RESET_VECTOR};
 
 const USAGE: &str = "\
 Maia games console (Pulsar D)
@@ -43,6 +44,8 @@ usage:
 options:
   --scale N             window scale: 1, 2 or 4 (default 2)
   --mute                no sound
+  --cooler stock|aio    the chip's cooler (default stock)
+  --clock MHZ           clock speed in MHz: 100 is stock, more is overclocking
   --headless            run without a window
   --frames N            stop after N frames (headless default: 600)
   --screenshot FILE     save the last frame as a PNG
@@ -74,6 +77,8 @@ const KEYS: &[(&str, Key, usize, u8)] = &[
 
 struct Options {
     program: String,
+    cooler: Cooler,
+    clock_mhz: u64,
     scale: usize,
     mute: bool,
     headless: bool,
@@ -87,6 +92,8 @@ fn parse_args() -> Result<Options, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut o = Options {
         program: String::new(),
+        cooler: Cooler::Stock,
+        clock_mhz: 100,
         scale: 2,
         mute: false,
         headless: false,
@@ -108,6 +115,19 @@ fn parse_args() -> Result<Options, String> {
                     .map_err(|_| "bad --scale")?
             }
             "--mute" => o.mute = true,
+            "--cooler" => {
+                let v = value(&mut i, "--cooler")?;
+                o.cooler =
+                    Cooler::from_name(&v).ok_or(format!("unknown cooler `{v}` (stock or aio)"))?;
+            }
+            "--clock" => {
+                o.clock_mhz = value(&mut i, "--clock")?
+                    .parse()
+                    .map_err(|_| "bad --clock")?;
+                if !(10..=400).contains(&o.clock_mhz) {
+                    return Err("--clock must be between 10 and 400 MHz".into());
+                }
+            }
             "--headless" => o.headless = true,
             "--frames" => {
                 o.frames = Some(
@@ -243,7 +263,7 @@ fn headless(m: &mut Machine, o: &Options) -> ExitCode {
     let secs = start.elapsed().as_secs_f64();
     eprintln!(
         "{frames} frames ({:.1} s of console time) in {secs:.2} s; {} instructions; {:.1} °C; sound in {loud_frames} frames",
-        m.ticks as f64 / CLOCK_HZ as f64,
+        m.seconds(),
         m.cores[0].retired + m.cores[1].retired,
         m.thermal.temp_c
     );
@@ -261,7 +281,7 @@ fn windowed(m: &mut Machine, o: &Options) -> ExitCode {
         _ => Scale::X2,
     };
     let mut window = match Window::new(
-        "Maia",
+        "Maia · Pulsar D",
         WIDTH,
         HEIGHT,
         WindowOptions {
@@ -329,11 +349,12 @@ fn windowed(m: &mut Machine, o: &Options) -> ExitCode {
         frames_since += 1;
         if last_report.elapsed().as_secs_f64() >= 1.0 {
             let busy: u64 = m.cores.iter().map(|c| c.cycles).sum();
-            let load =
-                (busy - busy_since) as f64 / (frames_since as f64 * TICKS_PER_FRAME as f64 * 2.0);
+            let load = (busy - busy_since) as f64
+                / (frames_since as f64 * m.ticks_per_frame() as f64 * 2.0);
             let state = if m.is_alive() { "" } else { " · stopped" };
             window.set_title(&format!(
-                "Maia · Pulsar D · {frames_since} fps · CPU {:.0}% · {:.0} °C{}{state}",
+                "Maia · Pulsar D @ {} MHz · {frames_since} fps · CPU {:.0}% · {:.0} °C{}{state}",
+                m.clock_hz / 1_000_000,
                 load * 100.0,
                 m.thermal.temp_c,
                 if m.thermal.throttling {
@@ -369,7 +390,18 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut m = Machine::pulsar_d();
+    let mut m = Machine::with_config(Config {
+        clock_hz: o.clock_mhz * 1_000_000,
+        cooler: o.cooler,
+        ..Config::default()
+    });
+    if o.clock_mhz != 100 || o.cooler != Cooler::Stock {
+        eprintln!(
+            "Pulsar D at {} MHz with the {}",
+            o.clock_mhz,
+            o.cooler.name()
+        );
+    }
     if let Err(e) = load_program(&mut m, &o.program) {
         eprintln!("{e}");
         return ExitCode::FAILURE;

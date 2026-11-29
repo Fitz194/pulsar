@@ -19,7 +19,7 @@
 use crate::bus::{Bus, BusError};
 use crate::cpu::{CoreState, Cpu};
 use crate::isa::irq;
-use crate::thermal::Thermal;
+use crate::thermal::{Cooler, Thermal};
 use crate::{CLOCK_HZ, DEFAULT_RAM_BYTES, NUM_CORES, RESET_VECTOR};
 
 /// Ticks per video frame: 100 MHz ÷ 60 Hz.
@@ -27,6 +27,26 @@ pub const TICKS_PER_FRAME: u64 = CLOCK_HZ / 60;
 
 /// How often the thermal model is updated, in ticks (≈ 0.66 ms).
 const THERMAL_PERIOD: u64 = 1 << 16;
+
+/// How to build a machine.
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    pub ram_bytes: usize,
+    /// Clock speed in Hz. 100 MHz is stock; more is overclocking.
+    pub clock_hz: u64,
+    pub cooler: Cooler,
+}
+
+impl Default for Config {
+    /// A standard Pulsar D: 512 MiB, 100 MHz, stock cooler.
+    fn default() -> Self {
+        Config {
+            ram_bytes: DEFAULT_RAM_BYTES,
+            clock_hz: CLOCK_HZ,
+            cooler: Cooler::Stock,
+        }
+    }
+}
 
 /// Why [`Machine::run`] returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,28 +69,45 @@ pub struct Machine {
     thermal_busy: u64,
     /// Ticks on which throttling stopped the cores.
     pub throttled_ticks: u64,
+    /// Clock speed in Hz.
+    pub clock_hz: u64,
+    ticks_per_frame: u64,
 }
 
 impl Machine {
     /// A standard Pulsar D system with 512 MiB of RAM.
     pub fn pulsar_d() -> Self {
-        Self::with_ram(DEFAULT_RAM_BYTES)
+        Self::with_config(Config::default())
     }
 
     /// A Pulsar D with a custom amount of RAM (handy for tests).
     pub fn with_ram(ram_bytes: usize) -> Self {
+        Self::with_config(Config {
+            ram_bytes,
+            ..Config::default()
+        })
+    }
+
+    /// A machine built to `config`.
+    pub fn with_config(config: Config) -> Self {
+        let clock_hz = config.clock_hz.max(1_000_000);
+        let ticks_per_frame = clock_hz / 60;
+        let mut bus = Bus::new(config.ram_bytes);
+        bus.clock_hz = clock_hz;
         let mut m = Machine {
             cores: [
                 Cpu::new(0, RESET_VECTOR, CoreState::Running),
                 Cpu::new(1, 0, CoreState::Parked),
             ],
-            bus: Bus::new(ram_bytes),
+            bus,
             ticks: 0,
-            thermal: Thermal::new(),
-            next_vblank: TICKS_PER_FRAME,
+            thermal: Thermal::with(config.cooler, clock_hz as f64 / CLOCK_HZ as f64),
+            next_vblank: ticks_per_frame,
             thermal_tick: 0,
             thermal_busy: 0,
             throttled_ticks: 0,
+            clock_hz,
+            ticks_per_frame,
         };
         m.publish_thermal();
         m
@@ -129,7 +166,7 @@ impl Machine {
         if self.ticks >= self.next_vblank {
             self.bus.video.frame += 1;
             self.bus.raise(irq::VBLANK);
-            self.next_vblank += TICKS_PER_FRAME;
+            self.next_vblank += self.ticks_per_frame;
         }
         if self.bus.timer_interval > 0 && self.ticks >= self.bus.next_timer {
             self.bus.raise(irq::TIMER);
@@ -149,7 +186,8 @@ impl Machine {
         }
         let busy: u64 = self.cores.iter().map(|c| c.cycles).sum();
         let activity = (busy - self.thermal_busy) as f64 / dt as f64;
-        self.thermal.update(dt as f64 / CLOCK_HZ as f64, activity);
+        self.thermal
+            .update(dt as f64 / self.clock_hz as f64, activity);
         self.thermal_tick = self.ticks;
         self.thermal_busy = busy;
         self.publish_thermal();
@@ -256,9 +294,19 @@ impl Machine {
     /// returns, so the framebuffer is ready to display. Used by the console's
     /// display loop.
     pub fn run_frame(&mut self) {
-        let target = (self.ticks / TICKS_PER_FRAME + 1) * TICKS_PER_FRAME;
+        let target = (self.ticks / self.ticks_per_frame + 1) * self.ticks_per_frame;
         self.advance(target, false);
         self.update_thermal();
+    }
+
+    /// Ticks in one video frame at this clock speed.
+    pub fn ticks_per_frame(&self) -> u64 {
+        self.ticks_per_frame
+    }
+
+    /// Seconds of chip time since reset.
+    pub fn seconds(&self) -> f64 {
+        self.ticks as f64 / self.clock_hz as f64
     }
 
     /// The frame number of the most recently completed frame.
@@ -355,6 +403,22 @@ mod tests {
         m.run_frame();
         assert_eq!(m.frame(), 2);
         assert_eq!(m.ticks, 3 * TICKS_PER_FRAME);
+    }
+
+    #[test]
+    fn overclocking_keeps_60_frames_per_second() {
+        let mut m = Machine::with_config(Config {
+            ram_bytes: 1 << 16,
+            clock_hz: 150_000_000,
+            cooler: Cooler::Aio,
+        });
+        m.load(RESET_VECTOR, &image(&[Instr::new(Halt)])).unwrap();
+        for _ in 0..61 {
+            m.run_frame();
+        }
+        assert_eq!(m.frame(), 60);
+        assert!((m.seconds() - 61.0 / 60.0).abs() < 1e-6);
+        assert_eq!(m.ticks_per_frame(), 2_500_000);
     }
 
     #[test]

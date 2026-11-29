@@ -29,7 +29,8 @@ pub mod video;
 pub use bus::{Bus, BusError};
 pub use cpu::{CoreState, Cpu, Fault};
 pub use isa::{Format, Instr, Opcode};
-pub use machine::{Machine, RunOutcome, TICKS_PER_FRAME};
+pub use machine::{Config, Machine, RunOutcome, TICKS_PER_FRAME};
+pub use thermal::Cooler;
 
 /// Address where programs are loaded and where core 0 starts running.
 pub const RESET_VECTOR: u64 = 0x0000_1000;
@@ -77,7 +78,8 @@ pub mod button {
 /// Model number reported by `cpuid` leaf 1.
 pub const MODEL_NUMBER: u64 = 0x0505;
 
-/// Nominal clock speed: 3.2 GHz ÷ 32.
+/// Nominal clock speed: 3.2 GHz ÷ 32. (Overclockers can change it with
+/// [`Config::clock_hz`].)
 pub const CLOCK_HZ: u64 = 100_000_000;
 
 /// Number of cores on the package.

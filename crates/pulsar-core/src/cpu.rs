@@ -22,7 +22,7 @@ use std::fmt;
 use crate::bus::{Bus, BusError};
 use crate::cache::{CoreCaches, Level, L2_HIT_CYCLES, MMIO_CYCLES};
 use crate::isa::{csr, decode, Instr, Opcode};
-use crate::{CLOCK_HZ, MODEL_NUMBER, NUM_CORES};
+use crate::{MODEL_NUMBER, NUM_CORES};
 
 /// Extra ticks for a multiply.
 pub const MUL_CYCLES: u32 = 2;
@@ -188,13 +188,13 @@ impl Cpu {
         self.state == CoreState::Running
     }
 
-    fn cpuid(&self, leaf: u64) -> u64 {
+    fn cpuid(&self, leaf: u64, clock_hz: u64) -> u64 {
         match leaf {
             0 => u64::from_le_bytes(*b"PULSAR D"),
             1 => MODEL_NUMBER,
             2 => self.id as u64,
             3 => NUM_CORES as u64,
-            4 => CLOCK_HZ,
+            4 => clock_hz,
             _ => 0,
         }
     }
@@ -300,7 +300,7 @@ impl Cpu {
         match i.op {
             Halt => self.state = CoreState::Halted,
             Nop | Fence => {}
-            Cpuid => self.set_reg(i.rd, self.cpuid(a)),
+            Cpuid => self.set_reg(i.rd, self.cpuid(a, bus.clock_hz)),
             Rdcyc => self.set_reg(i.rd, bus.now),
             Wfi => {
                 if bus.pending[self.id as usize] & self.imask == 0 {
