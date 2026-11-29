@@ -1,0 +1,20 @@
+[package]
+name = "maia"
+description = "The Maia games console, powered by the Pulsar D"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[features]
+default = ["audio"]
+# Sound output through the system's audio (needs ALSA headers on Linux:
+# `sudo apt install libasound2-dev`). Build without it using
+# `--no-default-features`.
+audio = ["dep:cpal"]
+
+[dependencies]
+pulsar-core = { path = "../pulsar-core" }
+pulsar-asm = { path = "../pulsar-asm" }
+minifb = "0.29"
+cpal = { version = "0.18", optional = true }

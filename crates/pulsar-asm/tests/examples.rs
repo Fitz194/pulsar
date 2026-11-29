@@ -60,3 +60,35 @@ fn dual_core() {
         "core 1 should have done real work"
     );
 }
+
+#[test]
+fn interrupts() {
+    let (out, m) = run_example("interrupts.s");
+    assert_eq!(
+        out,
+        "*****\nThe timer fired 5 times in 50 ms of chip time\n"
+    );
+    assert_eq!(m.cores[0].interrupts, 5);
+    // The core slept between interrupts instead of spinning.
+    assert!(m.cores[0].cycles < 10_000);
+}
+
+#[test]
+fn pong_assembles_and_boots() {
+    let path = format!("{}/../../examples/pong.s", env!("CARGO_MANIFEST_DIR"));
+    let image = pulsar_asm::assemble(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut m = Machine::with_ram(32 * 1024 * 1024);
+    m.load(image.base, &image.bytes).unwrap();
+    for _ in 0..10 {
+        m.run_frame();
+    }
+    assert_eq!(
+        m.cores[1].state,
+        CoreState::Waiting,
+        "core 1 (the AI) sleeps between frames"
+    );
+    assert!(
+        m.bus.video.blits > 50,
+        "the title screen was drawn with the blitter"
+    );
+}

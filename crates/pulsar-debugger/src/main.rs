@@ -124,8 +124,8 @@ fn run(image: &Image, max_ticks: u64) -> ExitCode {
 }
 
 fn summary(m: &Machine, elapsed: f64) {
-    let retired: u64 = m.cores.iter().map(|c| c.retired).sum();
     let chip_time = m.ticks as f64 / CLOCK_HZ as f64;
+    let mhz = m.ticks as f64 / elapsed.max(1e-9) / 1e6;
     eprintln!();
     eprintln!("── Pulsar D stopped after {} ticks ──", m.ticks);
     for c in &m.cores {
@@ -137,10 +137,19 @@ fn summary(m: &Machine, elapsed: f64) {
         );
     }
     eprintln!(
-        "   {:.3} ms of chip time at 100 MHz; host ran {:.1} million instructions/s",
+        "   {:.3} ms of chip time; emulated at {:.0} MHz ({:.0}% of real time); {:.1} °C",
         chip_time * 1e3,
-        retired as f64 / elapsed.max(1e-9) / 1e6
+        mhz,
+        mhz,
+        m.thermal.temp_c
     );
+    if m.thermal.throttle_events > 0 {
+        let n = m.thermal.throttle_events;
+        eprintln!(
+            "   the chip overheated and throttled {n} time{}",
+            if n == 1 { "" } else { "s" }
+        );
+    }
 }
 
 /// Source text for a line, without its comment.
@@ -214,6 +223,16 @@ fn show_regs(m: &Machine) {
         );
     }
     println!("  pc  {:#018x}    {:#018x}", m.cores[0].pc, m.cores[1].pc);
+    let (c0, c1) = (&m.cores[0], &m.cores[1]);
+    for (name, a, b) in [
+        ("status", c0.status, c1.status),
+        ("imask", c0.imask, c1.imask),
+        ("ipend", m.bus.pending[0], m.bus.pending[1]),
+        ("epc", c0.epc, c1.epc),
+        ("ivec", c0.ivec, c1.ivec),
+    ] {
+        println!("{name:>6}  {a:#018x}    {b:#018x}");
+    }
 }
 
 fn parse_addr(image: &Image, s: &str) -> Option<u64> {
@@ -352,11 +371,37 @@ fn debug(image: &Image, source: &str) -> ExitCode {
                     "chip time:        {:.6} s at 100 MHz",
                     m.ticks as f64 / CLOCK_HZ as f64
                 );
-                println!("bus transactions: {}", m.bus.transactions);
+                println!(
+                    "temperature:      {:.1} °C, {:.0} W{}; throttled {} times ({} ticks lost)",
+                    m.thermal.temp_c,
+                    m.thermal.power_w,
+                    if m.thermal.throttling {
+                        ", THROTTLING NOW"
+                    } else {
+                        ""
+                    },
+                    m.thermal.throttle_events,
+                    m.throttled_ticks
+                );
+                println!(
+                    "bus:              {} transactions, {} waited for the other core or blitter",
+                    m.bus.transactions, m.bus.contended
+                );
+                println!(
+                    "video:            frame {}, {} blits",
+                    m.bus.video.frame, m.bus.video.blits
+                );
                 for c in &m.cores {
+                    let k = &c.caches;
                     println!(
-                        "core {}: {}, {} instructions, {} cycles",
-                        c.id, c.state, c.retired, c.cycles
+                        "core {}: {}, {} instructions, {} busy ticks ({} stalled), {} interrupts",
+                        c.id, c.state, c.retired, c.cycles, c.stall_cycles, c.interrupts
+                    );
+                    println!(
+                        "        cache hit rates: L1I {:.1}%  L1D {:.1}%  L2 {:.1}%",
+                        k.l1i.stats.hit_rate() * 100.0,
+                        k.l1d.stats.hit_rate() * 100.0,
+                        k.l2.stats.hit_rate() * 100.0
                     );
                 }
             }

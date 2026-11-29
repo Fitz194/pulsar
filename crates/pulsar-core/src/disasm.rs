@@ -1,6 +1,6 @@
 //! Turns machine code back into readable Pulsar assembly.
 
-use crate::isa::{decode, Format, Instr};
+use crate::isa::{csr, decode, Format, Instr};
 
 /// Register name as the assembler writes it (`sp` and `lr` for r14 and r15).
 pub fn reg_name(r: u8) -> String {
@@ -9,6 +9,14 @@ pub fn reg_name(r: u8) -> String {
         15 => "lr".to_string(),
         n => format!("r{n}"),
     }
+}
+
+/// Control register name (`status`, `ipend`, ...) or its number.
+pub fn csr_name(n: i64) -> String {
+    csr::NAMES
+        .get(n as usize)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| n.to_string())
 }
 
 fn mem_operand(base: u8, offset: i64) -> String {
@@ -28,6 +36,8 @@ pub fn format_instr(i: &Instr, pc: u64) -> String {
         Format::None => m.to_string(),
         Format::Rd => format!("{m} {}", reg_name(i.rd)),
         Format::RdRs => format!("{m} {}, {}", reg_name(i.rd), reg_name(i.rs1)),
+        Format::CsrRead => format!("{m} {}, {}", reg_name(i.rd), csr_name(i.imm)),
+        Format::CsrWrite => format!("{m} {}, {}", csr_name(i.imm), reg_name(i.rs1)),
         Format::R => format!(
             "{m} {}, {}, {}",
             reg_name(i.rd),
@@ -103,5 +113,11 @@ mod tests {
             "cas r7, [r4], r6"
         );
         assert_eq!(disassemble(0xFFFF_FFFF, 0), ".word 0xffffffff");
+        assert_eq!(dis(Instr::new(Csrw).rs1(1).imm(4), 0), "csrw ipend, r1");
+        assert_eq!(dis(Instr::new(Csrr).rd(2).imm(5), 0), "csrr r2, imask");
+        assert_eq!(
+            dis(Instr::new(PaddusB).rd(1).rs1(2).rs2(3), 0),
+            "paddus.b r1, r2, r3"
+        );
     }
 }

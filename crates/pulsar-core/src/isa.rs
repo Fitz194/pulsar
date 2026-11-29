@@ -41,6 +41,10 @@ pub enum Format {
     J,
     /// Move wide: `movz rd, imm16, shift`.
     U,
+    /// Read a control register: `csrr rd, csr`.
+    CsrRead,
+    /// Write a control register: `csrw csr, rs1`.
+    CsrWrite,
 }
 
 /// How an I-type immediate is extended to 64 bits.
@@ -106,6 +110,10 @@ opcodes! {
     Fence = 0x02, "fence", None;
     Cpuid = 0x03, "cpuid", RdRs;
     Rdcyc = 0x04, "rdcyc", Rd;
+    Wfi   = 0x05, "wfi",   None;
+    Iret  = 0x06, "iret",  None;
+    Csrr  = 0x07, "csrr",  CsrRead;
+    Csrw  = 0x08, "csrw",  CsrWrite;
 
     Add  = 0x10, "add",  R;
     Sub  = 0x11, "sub",  R;
@@ -157,6 +165,49 @@ opcodes! {
     Bgeu = 0x55, "bgeu", B;
     Jal  = 0x58, "jal",  J;
     Jalr = 0x59, "jalr", I;
+
+    PaddB   = 0x60, "padd.b",   R;
+    PaddH   = 0x61, "padd.h",   R;
+    PaddW   = 0x62, "padd.w",   R;
+    PsubB   = 0x63, "psub.b",   R;
+    PsubH   = 0x64, "psub.h",   R;
+    PsubW   = 0x65, "psub.w",   R;
+    PaddusB = 0x66, "paddus.b", R;
+    PsubusB = 0x67, "psubus.b", R;
+    PmulH   = 0x68, "pmul.h",   R;
+    PcmpeqB = 0x69, "pcmpeq.b", R;
+}
+
+/// Control and status registers, read with `csrr` and written with `csrw`.
+pub mod csr {
+    /// Bit 0: interrupts enabled (IE). Bit 1: IE before the last interrupt (PIE).
+    pub const STATUS: u16 = 0;
+    /// Address of the interrupt handler.
+    pub const IVEC: u16 = 1;
+    /// Address to return to with `iret`.
+    pub const EPC: u16 = 2;
+    /// Which interrupt was taken (bit number: 0 = vblank, 1 = timer).
+    pub const CAUSE: u16 = 3;
+    /// Pending interrupts. Writing 1 bits clears them (acknowledges).
+    pub const IPEND: u16 = 4;
+    /// Which interrupts may wake `wfi` or be taken.
+    pub const IMASK: u16 = 5;
+
+    /// Assembly names, indexed by CSR number.
+    pub const NAMES: [&str; 6] = ["status", "ivec", "epc", "cause", "ipend", "imask"];
+
+    /// Looks up a CSR number by name.
+    pub fn from_name(name: &str) -> Option<u16> {
+        NAMES.iter().position(|&n| n == name).map(|i| i as u16)
+    }
+}
+
+/// Interrupt sources (bit masks for `ipend` and `imask`).
+pub mod irq {
+    /// The video chip finished a frame (60 times a second).
+    pub const VBLANK: u64 = 1 << 0;
+    /// The programmable timer fired.
+    pub const TIMER: u64 = 1 << 1;
 }
 
 impl Opcode {
@@ -300,6 +351,8 @@ pub fn encode(i: &Instr) -> Result<u32, EncodeError> {
         Format::None => op,
         Format::Rd => op | check_reg(i.rd)? << 20,
         Format::RdRs => op | check_reg(i.rd)? << 20 | check_reg(i.rs1)? << 16,
+        Format::CsrRead => op | check_reg(i.rd)? << 20 | check_range(i.imm, 0, 0xFFFF)? as u32,
+        Format::CsrWrite => op | check_reg(i.rs1)? << 16 | check_range(i.imm, 0, 0xFFFF)? as u32,
         Format::R | Format::Cas => {
             op | check_reg(i.rd)? << 20 | check_reg(i.rs1)? << 16 | check_reg(i.rs2)? << 12
         }
@@ -355,6 +408,14 @@ pub fn decode(word: u32) -> Option<Instr> {
             i.rd = a;
             i.rs1 = b;
         }
+        Format::CsrRead => {
+            i.rd = a;
+            i.imm = (word & 0xFFFF) as i64;
+        }
+        Format::CsrWrite => {
+            i.rs1 = b;
+            i.imm = (word & 0xFFFF) as i64;
+        }
         Format::R | Format::Cas => {
             i.rd = a;
             i.rs1 = b;
@@ -402,6 +463,8 @@ mod tests {
             Format::None => Instr::new(op),
             Format::Rd => Instr::new(op).rd(5),
             Format::RdRs => Instr::new(op).rd(5).rs1(9),
+            Format::CsrRead => Instr::new(op).rd(5).imm(4),
+            Format::CsrWrite => Instr::new(op).rs1(9).imm(5),
             Format::R | Format::Cas => i,
             Format::I | Format::Load => match op.imm_kind() {
                 ImmKind::Signed => i.rs2(0).imm(-1234),
@@ -428,7 +491,7 @@ mod tests {
     #[test]
     fn unknown_opcodes_do_not_decode() {
         assert_eq!(decode(0xFF00_0000), None);
-        assert_eq!(decode(0x0500_0000), None);
+        assert_eq!(decode(0x0F00_0000), None);
     }
 
     #[test]

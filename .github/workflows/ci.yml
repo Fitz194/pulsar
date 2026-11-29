@@ -12,6 +12,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install ALSA headers (for Maia's sound)
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -20,11 +22,21 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (Maia without sound)
+        run: cargo clippy -p maia --no-default-features -- -D warnings
       - name: Test
         run: cargo test
       - name: Run examples
         run: |
-          for f in examples/*.s; do
+          for f in hello fibonacci cpuid dual_core interrupts; do
             echo "== $f"
-            cargo run --release -q -p pulsar-debugger -- run "$f"
+            cargo run --release -q -p pulsar-debugger -- run "examples/$f.s"
           done
+      - name: Play Pong headless
+        run: |
+          cargo run --release -q -p maia -- examples/pong.s --headless --frames 900 \
+            --input "130:1" --screenshot pong.png --screenshots 80,330
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pong-screenshots
+          path: pong*.png

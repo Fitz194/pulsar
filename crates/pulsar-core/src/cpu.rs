@@ -1,11 +1,42 @@
-//! A single Pulsar D core: registers, program counter and the
-//! fetch–decode–execute loop.
+//! A single Pulsar D core: registers, control registers, caches, interrupts
+//! and the fetch–decode–execute loop.
+//!
+//! ## Timing
+//!
+//! The machine advances in **ticks** (one tick = one clock cycle at 100 MHz).
+//! A simple instruction takes one tick. Slower work makes the core *stall*
+//! for extra ticks before it starts the next instruction:
+//!
+//! | Cause | Extra ticks |
+//! |---|---|
+//! | `mul`, `pmul.h` | 2 |
+//! | `div`, `divu`, `rem`, `remu` | 19 |
+//! | Taken branch or jump (pipeline refill) | 1 |
+//! | L1 miss that hits L2 | 4 |
+//! | L2 miss (RAM over the shared bus) | 12, plus any wait for the bus |
+//! | Device register access | 4 |
+//! | Entering an interrupt handler | 2 |
 
 use std::fmt;
 
 use crate::bus::{Bus, BusError};
-use crate::isa::{decode, Instr, Opcode};
+use crate::cache::{CoreCaches, Level, L2_HIT_CYCLES, MMIO_CYCLES};
+use crate::isa::{csr, decode, Instr, Opcode};
 use crate::{CLOCK_HZ, MODEL_NUMBER, NUM_CORES};
+
+/// Extra ticks for a multiply.
+pub const MUL_CYCLES: u32 = 2;
+/// Extra ticks for a divide or remainder.
+pub const DIV_CYCLES: u32 = 19;
+/// Extra ticks for a taken branch or jump.
+pub const BRANCH_CYCLES: u32 = 1;
+/// Extra ticks to enter an interrupt handler.
+pub const IRQ_ENTRY_CYCLES: u32 = 2;
+
+/// `status` bit: interrupts enabled.
+pub const STATUS_IE: u64 = 1 << 0;
+/// `status` bit: interrupts were enabled before the current interrupt.
+pub const STATUS_PIE: u64 = 1 << 1;
 
 /// Why a core stopped unexpectedly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,7 +68,9 @@ impl fmt::Display for Fault {
 pub enum CoreState {
     /// Executing instructions.
     Running,
-    /// Asleep, waiting to be woken (core 1 at reset).
+    /// Asleep in `wfi` until an interrupt it listens for (`imask`) is pending.
+    Waiting,
+    /// Asleep until woken through `CORE1_START` (core 1 at reset).
     Parked,
     /// Stopped by a `halt` instruction.
     Halted,
@@ -49,6 +82,7 @@ impl fmt::Display for CoreState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CoreState::Running => f.write_str("running"),
+            CoreState::Waiting => f.write_str("waiting"),
             CoreState::Parked => f.write_str("parked"),
             CoreState::Halted => f.write_str("halted"),
             CoreState::Faulted(fault) => write!(f, "faulted: {fault}"),
@@ -64,10 +98,38 @@ pub struct Cpu {
     regs: [u64; 16],
     pub pc: u64,
     pub state: CoreState,
-    /// Cycles elapsed on this core.
+    /// Ticks this core spent awake (running or stalled).
     pub cycles: u64,
     /// Instructions completed on this core.
     pub retired: u64,
+    /// Ticks left before the next instruction can start.
+    pub stall: u32,
+    /// Ticks spent stalled, for statistics.
+    pub stall_cycles: u64,
+    /// Interrupts taken so far.
+    pub interrupts: u64,
+    /// This core's private L1 and L2 caches.
+    pub caches: CoreCaches,
+    pub status: u64,
+    pub ivec: u64,
+    pub epc: u64,
+    pub cause: u64,
+    pub imask: u64,
+}
+
+fn lanes(a: u64, b: u64, bits: u32, f: impl Fn(u64, u64) -> u64) -> u64 {
+    let mask = if bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+    let mut out = 0;
+    for lane in 0..64 / bits {
+        let shift = lane * bits;
+        let r = f((a >> shift) & mask, (b >> shift) & mask) & mask;
+        out |= r << shift;
+    }
+    out
 }
 
 impl Cpu {
@@ -80,6 +142,15 @@ impl Cpu {
             state,
             cycles: 0,
             retired: 0,
+            stall: 0,
+            stall_cycles: 0,
+            interrupts: 0,
+            caches: CoreCaches::new(),
+            status: 0,
+            ivec: 0,
+            epc: 0,
+            cause: 0,
+            imask: 0,
         }
     }
 
@@ -112,6 +183,11 @@ impl Cpu {
         self.state = CoreState::Running;
     }
 
+    /// True if the core is doing work this tick (running or stalled).
+    pub fn is_busy(&self) -> bool {
+        self.state == CoreState::Running
+    }
+
     fn cpuid(&self, leaf: u64) -> u64 {
         match leaf {
             0 => u64::from_le_bytes(*b"PULSAR D"),
@@ -123,26 +199,98 @@ impl Cpu {
         }
     }
 
-    /// Runs one instruction. Does nothing unless the core is running.
-    pub fn step(&mut self, bus: &mut Bus) {
-        if self.state != CoreState::Running {
-            return;
-        }
-        if let Err(fault) = self.execute(bus) {
-            self.state = CoreState::Faulted(fault);
+    fn read_csr(&self, n: i64, bus: &Bus) -> u64 {
+        match n as u16 {
+            csr::STATUS => self.status,
+            csr::IVEC => self.ivec,
+            csr::EPC => self.epc,
+            csr::CAUSE => self.cause,
+            csr::IPEND => bus.pending[self.id as usize],
+            csr::IMASK => self.imask,
+            _ => 0,
         }
     }
 
-    fn execute(&mut self, bus: &mut Bus) -> Result<(), Fault> {
+    fn write_csr(&mut self, n: i64, value: u64, bus: &mut Bus) {
+        match n as u16 {
+            csr::STATUS => self.status = value & (STATUS_IE | STATUS_PIE),
+            csr::IVEC => self.ivec = value & !3,
+            csr::EPC => self.epc = value & !3,
+            csr::CAUSE => self.cause = value,
+            // Writing 1 bits acknowledges (clears) those interrupts.
+            csr::IPEND => bus.pending[self.id as usize] &= !value,
+            csr::IMASK => self.imask = value,
+            _ => {}
+        }
+    }
+
+    /// Advances this core by one tick.
+    #[inline]
+    pub fn step(&mut self, bus: &mut Bus) {
+        match self.state {
+            CoreState::Running => {}
+            // Wake from `wfi` once an interrupt we listen for is pending.
+            CoreState::Waiting if bus.pending[self.id as usize] & self.imask != 0 => {
+                self.state = CoreState::Running;
+            }
+            _ => return,
+        }
+        self.cycles += 1;
+        if self.stall > 0 {
+            self.stall -= 1;
+            self.stall_cycles += 1;
+            return;
+        }
+
+        let ready = bus.pending[self.id as usize] & self.imask;
+        if self.status & STATUS_IE != 0 && ready != 0 {
+            self.enter_interrupt(ready.trailing_zeros() as u64);
+            return;
+        }
+
+        match self.execute(bus) {
+            Ok(extra) => self.stall = extra,
+            Err(fault) => self.state = CoreState::Faulted(fault),
+        }
+    }
+
+    fn enter_interrupt(&mut self, cause: u64) {
+        self.epc = self.pc;
+        self.cause = cause;
+        let ie = self.status & STATUS_IE;
+        self.status = ie << 1; // PIE = IE, IE = 0
+        self.pc = self.ivec;
+        self.interrupts += 1;
+        self.stall = IRQ_ENTRY_CYCLES;
+    }
+
+    /// Extra ticks for a data access to `addr`.
+    fn data_cost(&mut self, bus: &mut Bus, addr: u64) -> u32 {
+        if !bus.is_ram(addr) {
+            return MMIO_CYCLES;
+        }
+        match self.caches.data(addr) {
+            Level::L1 => 0,
+            Level::L2 => L2_HIT_CYCLES,
+            Level::Ram => bus.ram_transfer(),
+        }
+    }
+
+    /// Runs one instruction; returns how many extra ticks it needs.
+    fn execute(&mut self, bus: &mut Bus) -> Result<u32, Fault> {
         let pc = self.pc;
         if !pc.is_multiple_of(4) {
             return Err(Fault::Misaligned { pc, addr: pc });
         }
         let bus_fault = |e: BusError| Fault::Bus { pc, addr: e.addr };
         let word = bus.fetch(pc).map_err(bus_fault)?;
+        let mut extra = match self.caches.fetch(pc) {
+            Level::L1 => 0,
+            Level::L2 => L2_HIT_CYCLES,
+            Level::Ram => bus.ram_transfer(),
+        };
         let i: Instr = decode(word).ok_or(Fault::IllegalInstruction { pc, word })?;
 
-        self.cycles += 1;
         let mut next_pc = pc.wrapping_add(4);
         let a = self.reg(i.rs1);
         let b = self.reg(i.rs2);
@@ -150,12 +298,22 @@ impl Cpu {
 
         use Opcode::*;
         match i.op {
-            Halt => {
-                self.state = CoreState::Halted;
-            }
+            Halt => self.state = CoreState::Halted,
             Nop | Fence => {}
             Cpuid => self.set_reg(i.rd, self.cpuid(a)),
-            Rdcyc => self.set_reg(i.rd, self.cycles),
+            Rdcyc => self.set_reg(i.rd, bus.now),
+            Wfi => {
+                if bus.pending[self.id as usize] & self.imask == 0 {
+                    self.state = CoreState::Waiting;
+                }
+            }
+            Iret => {
+                self.status = (self.status & STATUS_PIE) >> 1 | (self.status & STATUS_PIE);
+                next_pc = self.epc;
+                extra += BRANCH_CYCLES;
+            }
+            Csrr => self.set_reg(i.rd, self.read_csr(i.imm, bus)),
+            Csrw => self.write_csr(i.imm, a, bus),
 
             Add => self.set_reg(i.rd, a.wrapping_add(b)),
             Sub => self.set_reg(i.rd, a.wrapping_sub(b)),
@@ -165,11 +323,20 @@ impl Cpu {
             Shl => self.set_reg(i.rd, a << (b & 63)),
             Shr => self.set_reg(i.rd, a >> (b & 63)),
             Sar => self.set_reg(i.rd, ((a as i64) >> (b & 63)) as u64),
-            Mul => self.set_reg(i.rd, a.wrapping_mul(b)),
-            Div => self.set_reg(i.rd, div_signed(a, b)),
-            Divu => self.set_reg(i.rd, a.checked_div(b).unwrap_or(u64::MAX)),
-            Rem => self.set_reg(i.rd, rem_signed(a, b)),
-            Remu => self.set_reg(i.rd, a.checked_rem(b).unwrap_or(a)),
+            Mul => {
+                self.set_reg(i.rd, a.wrapping_mul(b));
+                extra += MUL_CYCLES;
+            }
+            Div | Divu | Rem | Remu => {
+                let v = match i.op {
+                    Div => div_signed(a, b),
+                    Divu => a.checked_div(b).unwrap_or(u64::MAX),
+                    Rem => rem_signed(a, b),
+                    _ => a.checked_rem(b).unwrap_or(a),
+                };
+                self.set_reg(i.rd, v);
+                extra += DIV_CYCLES;
+            }
             Slt => self.set_reg(i.rd, ((a as i64) < (b as i64)) as u64),
             Sltu => self.set_reg(i.rd, (a < b) as u64),
 
@@ -195,6 +362,7 @@ impl Cpu {
                 let addr = a.wrapping_add(imm);
                 check_aligned(pc, addr, size)?;
                 let raw = bus.read(addr, size).map_err(bus_fault)?;
+                extra += self.data_cost(bus, addr);
                 let value = match i.op {
                     Lb => raw as u8 as i8 as i64 as u64,
                     Lh => raw as u16 as i16 as i64 as u64,
@@ -208,6 +376,7 @@ impl Cpu {
                 let addr = a.wrapping_add(imm);
                 check_aligned(pc, addr, size)?;
                 bus.write(addr, size, b).map_err(bus_fault)?;
+                extra += self.data_cost(bus, addr);
             }
             Cas => {
                 // Lockstep execution makes this read–compare–write indivisible:
@@ -217,6 +386,7 @@ impl Cpu {
                 if old == self.reg(i.rd) {
                     bus.write(a, 8, b).map_err(bus_fault)?;
                 }
+                extra += self.data_cost(bus, a);
                 self.set_reg(i.rd, old);
             }
 
@@ -231,24 +401,41 @@ impl Cpu {
                 };
                 if taken {
                     next_pc = pc.wrapping_add((i.imm * 4) as u64);
+                    extra += BRANCH_CYCLES;
                 }
             }
             Jal => {
                 self.set_reg(i.rd, pc.wrapping_add(4));
                 next_pc = pc.wrapping_add((i.imm * 4) as u64);
+                extra += BRANCH_CYCLES;
             }
             Jalr => {
                 let target = a.wrapping_add(imm) & !3;
                 self.set_reg(i.rd, pc.wrapping_add(4));
                 next_pc = target;
+                extra += BRANCH_CYCLES;
             }
+
+            PaddB => self.set_reg(i.rd, lanes(a, b, 8, u64::wrapping_add)),
+            PaddH => self.set_reg(i.rd, lanes(a, b, 16, u64::wrapping_add)),
+            PaddW => self.set_reg(i.rd, lanes(a, b, 32, u64::wrapping_add)),
+            PsubB => self.set_reg(i.rd, lanes(a, b, 8, u64::wrapping_sub)),
+            PsubH => self.set_reg(i.rd, lanes(a, b, 16, u64::wrapping_sub)),
+            PsubW => self.set_reg(i.rd, lanes(a, b, 32, u64::wrapping_sub)),
+            PaddusB => self.set_reg(i.rd, lanes(a, b, 8, |x, y| (x + y).min(0xFF))),
+            PsubusB => self.set_reg(i.rd, lanes(a, b, 8, u64::saturating_sub)),
+            PmulH => {
+                self.set_reg(i.rd, lanes(a, b, 16, u64::wrapping_mul));
+                extra += MUL_CYCLES;
+            }
+            PcmpeqB => self.set_reg(i.rd, lanes(a, b, 8, |x, y| if x == y { 0xFF } else { 0 })),
         }
 
         self.retired += 1;
-        if self.state == CoreState::Running {
+        if self.state != CoreState::Halted {
             self.pc = next_pc;
         }
-        Ok(())
+        Ok(extra)
     }
 }
 
@@ -281,21 +468,27 @@ fn rem_signed(a: u64, b: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::isa::{encode, Instr, Opcode::*};
+    use crate::isa::{encode, irq, Instr, Opcode::*};
 
-    /// Loads `prog` at 0, runs core 0 until it stops, returns the core.
-    fn run(prog: &[Instr]) -> (Cpu, Bus) {
+    fn bus_with(prog: &[Instr]) -> Bus {
         let mut bus = Bus::new(4096);
         let bytes: Vec<u8> = prog
             .iter()
             .flat_map(|i| encode(i).unwrap().to_le_bytes())
             .collect();
         bus.load(0, &bytes).unwrap();
+        bus
+    }
+
+    /// Loads `prog` at 0, runs core 0 until it stops, returns the core.
+    fn run(prog: &[Instr]) -> (Cpu, Bus) {
+        let mut bus = bus_with(prog);
         let mut cpu = Cpu::new(0, 0, CoreState::Running);
-        for _ in 0..10_000 {
+        for t in 0..100_000 {
             if cpu.state != CoreState::Running {
                 break;
             }
+            bus.now = t;
             cpu.step(&mut bus);
         }
         (cpu, bus)
@@ -458,5 +651,121 @@ mod tests {
             Instr::new(Ld).rd(2).rs1(1),
         ]);
         assert!(matches!(cpu.state, CoreState::Faulted(Fault::Bus { .. })));
+    }
+
+    #[test]
+    fn slow_instructions_stall() {
+        // Warm the instruction cache line first, then compare timings.
+        let (fast, _) = run(&[
+            li(1, 6),
+            li(2, 7),
+            Instr::new(Add).rd(3).rs1(1).rs2(2),
+            Instr::new(Halt),
+        ]);
+        let (slow, _) = run(&[
+            li(1, 6),
+            li(2, 7),
+            Instr::new(Div).rd(3).rs1(1).rs2(2),
+            Instr::new(Halt),
+        ]);
+        assert_eq!(slow.cycles - fast.cycles, DIV_CYCLES as u64);
+        assert_eq!(slow.retired, fast.retired);
+    }
+
+    #[test]
+    fn caches_make_repeat_accesses_cheap() {
+        let (cpu, _) = run(&[
+            li(1, 0x800),
+            Instr::new(Ld).rd(2).rs1(1),
+            Instr::new(Ld).rd(2).rs1(1),
+            Instr::new(Ld).rd(2).rs1(1).imm(8),
+            Instr::new(Halt),
+        ]);
+        assert_eq!(cpu.caches.l1d.stats.misses, 1);
+        assert_eq!(cpu.caches.l1d.stats.hits, 2);
+    }
+
+    #[test]
+    fn simd_lanes() {
+        let (cpu, _) = run(&[
+            Instr::new(Movz).rd(1).imm(0xF001).shift(0),
+            Instr::new(Movk).rd(1).imm(0x80FF).shift(16),
+            Instr::new(Movz).rd(2).imm(0x2002).shift(0),
+            Instr::new(Movk).rd(2).imm(0x8001).shift(16),
+            Instr::new(PaddB).rd(3).rs1(1).rs2(2),
+            Instr::new(PaddusB).rd(4).rs1(1).rs2(2),
+            Instr::new(PaddH).rd(5).rs1(1).rs2(2),
+            Instr::new(PcmpeqB).rd(6).rs1(1).rs1(1).rs2(1),
+            Instr::new(PsubusB).rd(7).rs1(2).rs2(1),
+            Instr::new(Halt),
+        ]);
+        // bytes of r1: 01 F0 FF 80, r2: 02 20 01 80
+        assert_eq!(cpu.reg(3) & 0xFFFF_FFFF, 0x0000_1003); // 03 10 00 00 (wrapping)
+        assert_eq!(cpu.reg(4) & 0xFFFF_FFFF, 0xFFFF_FF03); // saturating
+        assert_eq!(cpu.reg(5) & 0xFFFF_FFFF, 0x0100_1003); // 16-bit lanes
+        assert_eq!(cpu.reg(6), u64::MAX);
+        assert_eq!(cpu.reg(7) & 0xFFFF_FFFF, 0x0000_0001);
+    }
+
+    #[test]
+    fn wfi_sleeps_until_an_interrupt_is_pending() {
+        let mut bus = bus_with(&[
+            li(1, irq::VBLANK as i64),
+            Instr::new(Csrw).rs1(1).imm(csr::IMASK as i64),
+            Instr::new(Wfi),
+            li(2, 42),
+            Instr::new(Halt),
+        ]);
+        let mut cpu = Cpu::new(0, 0, CoreState::Running);
+        for _ in 0..200 {
+            cpu.step(&mut bus);
+        }
+        assert_eq!(cpu.state, CoreState::Waiting);
+        assert_eq!(cpu.reg(2), 0);
+        bus.raise(irq::VBLANK);
+        for _ in 0..200 {
+            cpu.step(&mut bus);
+        }
+        assert_eq!(cpu.state, CoreState::Halted);
+        assert_eq!(cpu.reg(2), 42);
+    }
+
+    #[test]
+    fn interrupt_handler_runs_and_returns() {
+        // 0x00: set ivec = 0x40, imask = timer, enable interrupts, then spin.
+        let mut prog = vec![
+            li(1, 0x40),
+            Instr::new(Csrw).rs1(1).imm(csr::IVEC as i64),
+            li(1, irq::TIMER as i64),
+            Instr::new(Csrw).rs1(1).imm(csr::IMASK as i64),
+            li(1, STATUS_IE as i64),
+            Instr::new(Csrw).rs1(1).imm(csr::STATUS as i64),
+            Instr::new(Beq).imm(0), // 0x18: spin forever
+        ];
+        while prog.len() < 16 {
+            prog.push(Instr::new(Nop));
+        }
+        // 0x40: handler: count in r5, acknowledge, return.
+        prog.extend([
+            Instr::new(Addi).rd(5).rs1(5).imm(1),
+            Instr::new(Csrr).rd(6).imm(csr::CAUSE as i64),
+            li(7, irq::TIMER as i64),
+            Instr::new(Csrw).rs1(7).imm(csr::IPEND as i64),
+            Instr::new(Iret),
+        ]);
+        let mut bus = bus_with(&prog);
+        let mut cpu = Cpu::new(0, 0, CoreState::Running);
+        for _ in 0..300 {
+            cpu.step(&mut bus);
+        }
+        bus.raise(irq::TIMER);
+        for _ in 0..300 {
+            cpu.step(&mut bus);
+        }
+        assert_eq!(cpu.reg(5), 1, "handler ran once");
+        assert_eq!(cpu.reg(6), 1, "cause = timer (bit 1)");
+        assert_eq!(cpu.interrupts, 1);
+        assert_eq!(cpu.pc, 0x18, "back in the spin loop");
+        assert_eq!(cpu.status & STATUS_IE, STATUS_IE, "interrupts re-enabled");
     }
 }

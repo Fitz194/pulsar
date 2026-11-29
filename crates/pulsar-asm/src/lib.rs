@@ -41,6 +41,11 @@
 //! | `push rs` | `addi sp, sp, -8` + `sd rs, [sp]` |
 //! | `pop rd` | `ld rd, [sp]` + `addi sp, sp, 8` |
 //!
+//! ## Control registers
+//!
+//! `csrr` and `csrw` take control registers by name: `status`, `ivec`, `epc`,
+//! `cause`, `ipend` and `imask` (or by number).
+//!
 //! ## Directives
 //!
 //! `.org addr`, `.align n`, `.equ NAME, value`, `.byte`, `.half`, `.word`,
@@ -49,7 +54,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
-use pulsar_core::isa::{encode, Format, Instr, Opcode};
+use pulsar_core::isa::{csr, encode, Format, Instr, Opcode};
 use pulsar_core::RESET_VECTOR;
 
 /// An assembly error, tied to a 1-based source line.
@@ -413,6 +418,22 @@ fn value(line: usize, s: &str, syms: &Symbols) -> Result<i64, AsmError> {
     eval(line, s, syms)?.ok_or_else(|| err(line, format!("unknown symbol in `{}`", s.trim())))
 }
 
+/// A control register, by name (`status`, `ipend`, ...) or number.
+fn csr_operand(line: usize, s: &str, syms: &Symbols) -> Result<i64, AsmError> {
+    match csr::from_name(&s.trim().to_ascii_lowercase()) {
+        Some(n) => Ok(n as i64),
+        None => value(line, s, syms).map_err(|_| {
+            err(
+                line,
+                format!(
+                    "expected a control register ({}), found `{s}`",
+                    csr::NAMES.join(", ")
+                ),
+            )
+        }),
+    }
+}
+
 /// Parses `[base]`, `[base + expr]` or `[base - expr]`.
 fn mem_operand(line: usize, s: &str, syms: Option<&Symbols>) -> Result<(u8, i64), AsmError> {
     let inner = s
@@ -769,6 +790,14 @@ fn instructions(
                     expect_args(line, op, a, 3)?;
                     i.rd(r(0)?).rs1(r(1)?).rs2(r(2)?)
                 }
+                Format::CsrRead => {
+                    expect_args(line, op, a, 2)?;
+                    i.rd(r(0)?).imm(csr_operand(line, &a[1], syms)?)
+                }
+                Format::CsrWrite => {
+                    expect_args(line, op, a, 2)?;
+                    i.rs1(r(1)?).imm(csr_operand(line, &a[0], syms)?)
+                }
                 Format::I => {
                     if code == Jalr && a.len() == 2 {
                         i.rd(r(0)?).rs1(r(1)?)
@@ -995,7 +1024,11 @@ mod tests {
              push lr\n\
              pop lr\n\
              li r8, '\\n'\n\
-             ret\n",
+             ret\n\
+             csrw ipend, r1\n\
+             csrr r2, imask\n\
+             wfi\n\
+             padd.b r1, r2, r3\n",
         )
         .unwrap();
         assert_eq!(
@@ -1011,6 +1044,10 @@ mod tests {
                 "addi sp, sp, 8",
                 "addi r8, r0, 10",
                 "jalr r0, lr, 0",
+                "csrw ipend, r1",
+                "csrr r2, imask",
+                "wfi",
+                "padd.b r1, r2, r3",
             ]
         );
     }

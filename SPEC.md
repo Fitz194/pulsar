@@ -1,29 +1,33 @@
-# Pulsar D — architecture specification
+# Pulsar D and the Maia games system: architecture specification
 
-> A 1:32 scale model of a dual-core 2005 desktop processor, built in software.
+> A 1:32 scale model of a dual-core 2005 desktop processor, built in software,
+> and the games console built around it.
 
-Pulsar D is inspired by the Intel Pentium D (Smithfield, May 2005): two cores on one
-package, each with its own L2 cache, talking to each other and to memory over a shared
-front-side bus. It keeps that layout and personality, but swaps x86's variable-length
-instructions for a clean RISC instruction set that is pleasant to decode, assemble and
-learn from.
+**Pulsar D** is inspired by the Intel Pentium D (Smithfield, May 2005): two cores on
+one package, each with its own caches, talking to each other and to memory over a
+shared front-side bus. It keeps that layout and personality (including running hot),
+but swaps x86's variable-length instructions for a clean RISC instruction set that's
+pleasant to decode, assemble and learn from.
+
+**Maia** is the games system: a Pulsar D plus a video chip, a sound chip and two
+gamepads.
 
 | | Pentium D 840 (2005) | Pulsar D |
 |---|---|---|
 | Cores | 2 | 2, sharing a front-side bus |
-| Clock | 3.2 GHz | 100 MHz per core (1:32 scale) |
+| Clock | 3.2 GHz | 100 MHz (1:32 scale) |
 | Registers | 16 × 64-bit general purpose | 16 × 64-bit general purpose |
 | Instruction set | x86-64, variable length | Pulsar RISC, fixed 4-byte instructions |
-| L2 cache | 1 MB per core | 1 MB per core, simulated (planned) |
-| Vector maths | SSE3 | Small SIMD unit (planned) |
+| L1 caches | Separate instruction and data caches per core | 16 KiB instruction + 16 KiB data per core |
+| L2 cache | 1 MB per core | 1 MiB per core |
+| SIMD | MMX, SSE–SSE3 | MMX-style packed integer maths |
+| Power | 130 W, thermal throttling | Simulated, with thermal throttling |
 | RAM | DDR2 | 512 MiB |
 | Byte order | Little-endian | Little-endian |
 
-Status markers: **[done]** implemented, **[planned]** reserved in the spec but not built yet.
-
 ---
 
-## 1. Registers [done]
+## 1. Registers
 
 Each core has its own register file:
 
@@ -35,12 +39,25 @@ Each core has its own register file:
 | `r15` | `lr` | Link register: `jal`/`call` put the return address here |
 | `pc` | | Program counter (not directly addressable) |
 
-All registers are 64 bits wide. Every register starts at 0 on reset.
+All registers are 64 bits wide and start at 0 on reset.
 
-## 2. Instruction encoding [done]
+### Control registers
 
-Every instruction is exactly 32 bits, stored little-endian, and must sit at a
-4-byte-aligned address. The top byte is always the opcode.
+Read with `csrr rd, name` and written with `csrw name, rs`.
+
+| # | Name | Meaning |
+|---|---|---|
+| 0 | `status` | Bit 0 `IE`: interrupts enabled. Bit 1 `PIE`: `IE` before the current interrupt |
+| 1 | `ivec` | Address of the interrupt handler |
+| 2 | `epc` | Where `iret` returns to |
+| 3 | `cause` | Which interrupt was taken (its bit number) |
+| 4 | `ipend` | This core's pending interrupts. **Writing 1 bits clears them** (acknowledge) |
+| 5 | `imask` | Which interrupts this core listens to (for `wfi` and for being interrupted) |
+
+## 2. Instruction encoding
+
+Every instruction is exactly 32 bits, stored little-endian at a 4-byte-aligned address.
+The top byte is always the opcode.
 
 ```
          31      24 23    20 19    16 15    12 11                 0
@@ -50,27 +67,31 @@ S-type  | opcode   |  rs2   |  rs1   |          imm16              |   stores
 B-type  | opcode   |  rs1   |  rs2   |          imm16              |   branches
 J-type  | opcode   |   rd   |               imm20                  |
 U-type  | opcode   |   rd   | hw |00|          imm16              |   movz/movk
+CSR     | opcode   |   rd   |  rs1   |        csr number           |   csrr / csrw
 ```
 
 * `imm16` is sign-extended to 64 bits, except for `andi`, `ori` and `xori`, which
   zero-extend it, and the immediate shifts, which use only its low 6 bits.
 * Branch and jump offsets count **instructions**, not bytes, measured from the address
-  of the branch itself: `target = pc + offset × 4`. That gives branches a reach of
-  ±128 KiB and `jal` a reach of ±2 MiB.
-* `hw` selects which 16-bit slice of the register `movz`/`movk` writes
-  (shift = `hw × 16`).
+  of the branch itself: `target = pc + offset × 4`. Branches reach ±128 KiB and `jal`
+  reaches ±2 MiB.
+* `hw` selects which 16-bit slice `movz`/`movk` writes (shift = `hw × 16`).
 
-## 3. Instruction set [done]
+## 3. Instruction set
 
 ### System
 
-| Opcode | Mnemonic | Operands | Effect |
-|---|---|---|---|
-| `0x00` | `halt` | | Stop this core |
-| `0x01` | `nop` | | Do nothing |
-| `0x02` | `fence` | | Memory ordering barrier (a no-op while cores run in lockstep) |
-| `0x03` | `cpuid` | `rd, rs1` | `rd = cpuid(leaf = rs1)`, see §6 |
-| `0x04` | `rdcyc` | `rd` | `rd` = this core's cycle counter |
+| Opcode | Mnemonic | Effect |
+|---|---|---|
+| `0x00` | `halt` | Stop this core |
+| `0x01` | `nop` | Do nothing |
+| `0x02` | `fence` | Memory ordering barrier (a no-op while cores run in lockstep) |
+| `0x03` | `cpuid rd, rs1` | `rd = cpuid(leaf = rs1)`, see §7 |
+| `0x04` | `rdcyc rd` | `rd` = ticks since reset (a constant-rate clock, like x86's TSC) |
+| `0x05` | `wfi` | Sleep until an interrupt in `imask` is pending (see §5) |
+| `0x06` | `iret` | Return from an interrupt: `pc = epc`, `IE = PIE` |
+| `0x07` | `csrr rd, csr` | Read a control register |
+| `0x08` | `csrw csr, rs1` | Write a control register |
 
 ### Arithmetic and logic, register–register (R-type)
 
@@ -116,13 +137,12 @@ dividend for the remainder; `i64::MIN / −1` gives `i64::MIN` with remainder 0.
 | `0x30` | `movz rd, imm16, shift` | `rd = imm16 << shift` (other bits zeroed) |
 | `0x31` | `movk rd, imm16, shift` | replace bits `[shift+15 : shift]` of `rd` with `imm16` |
 
-`shift` is 0, 16, 32 or 48. Any 64-bit constant takes at most four instructions;
-the assembler's `li` pseudo-instruction picks the shortest sequence for you.
+`shift` is 0, 16, 32 or 48. The assembler's `li` picks the shortest sequence.
 
 ### Memory
 
-Loads (I-type) and stores (S-type) use `address = rs1 + sign_extend(imm16)` and
-must be naturally aligned (a `ld` address must be a multiple of 8, and so on).
+Loads (I-type) and stores (S-type) use `address = rs1 + sign_extend(imm16)` and must be
+naturally aligned.
 
 | Opcode | Mnemonic | Effect |
 |---|---|---|
@@ -137,9 +157,9 @@ must be naturally aligned (a `ld` address must be a multiple of 8, and so on).
 | `0x49` | `sh` | store low 16 bits |
 | `0x4A` | `sw` | store low 32 bits |
 | `0x4B` | `sd` | store 64 bits |
-| `0x4C` | `cas rd, [rs1], rs2` | atomic compare-and-swap, see below |
+| `0x4C` | `cas rd, [rs1], rs2` | atomic compare-and-swap |
 
-`cas` is how the two cores coordinate. In one indivisible step it does:
+`cas` is how the two cores coordinate. In one indivisible step:
 
 ```
 old = mem64[rs1]
@@ -162,9 +182,28 @@ It succeeded if the value that comes back in `rd` equals the value you expected.
 | `0x58` | `jal rd, label` | `rd = pc + 4; pc = label` |
 | `0x59` | `jalr rd, rs1, imm` | `rd = pc + 4; pc = (rs1 + imm) & ~3` |
 
-Any opcode not listed here raises an illegal-instruction fault.
+### SIMD: packed integer maths
 
-## 4. Faults [done]
+In the spirit of MMX, these treat a 64-bit register as several smaller lanes and work
+on all of them at once: 8 bytes (`.b`), 4 halfwords (`.h`) or 2 words (`.w`). All are
+R-type: `padd.b rd, rs1, rs2`.
+
+| Opcode | Mnemonic | Per lane |
+|---|---|---|
+| `0x60` | `padd.b` | add, wrapping |
+| `0x61` | `padd.h` | add, wrapping |
+| `0x62` | `padd.w` | add, wrapping |
+| `0x63` | `psub.b` | subtract, wrapping |
+| `0x64` | `psub.h` | subtract, wrapping |
+| `0x65` | `psub.w` | subtract, wrapping |
+| `0x66` | `paddus.b` | add, saturating at 255 (handy for brightening pixels) |
+| `0x67` | `psubus.b` | subtract, saturating at 0 |
+| `0x68` | `pmul.h` | multiply, low 16 bits |
+| `0x69` | `pcmpeq.b` | `0xFF` where equal, else `0x00` |
+
+Any opcode not listed raises an illegal-instruction fault.
+
+## 4. Faults
 
 A core that hits a fault stops in the `Faulted` state, and the debugger shows why:
 
@@ -172,20 +211,40 @@ A core that hits a fault stops in the `Faulted` state, and the debugger shows wh
 * **Misaligned access**: a load, store or instruction fetch at an unaligned address.
 * **Bus error**: an access to an address with nothing mapped there.
 
-Interrupts and fault handlers are **[planned]**.
+## 5. Interrupts
 
-## 5. Memory map [done for RAM and system registers]
+Devices raise interrupts by setting bits in every core's `ipend`:
+
+| Bit | Mask | Source |
+|---|---|---|
+| 0 | `1` | **VBLANK**: the video chip finished a frame (60 Hz) |
+| 1 | `2` | **TIMER**: the programmable timer fired |
+
+* **Waiting:** `wfi` puts the core to sleep until `ipend & imask` is non-zero. This
+  works whether or not interrupts are enabled, so a game can simply loop on
+  `wfi` → acknowledge → do one frame's work.
+* **Taking an interrupt:** before each instruction, if `status.IE` is set and
+  `ipend & imask` is non-zero, the core saves `pc` in `epc`, records the lowest
+  pending bit number in `cause`, copies `IE` into `PIE`, clears `IE`, and jumps to
+  `ivec`.
+* **Returning:** `iret` jumps back to `epc` and restores `IE` from `PIE`.
+* **Acknowledging:** pending bits stay set until software clears them by writing
+  1s to `ipend` (`csrw ipend, rX`). A handler that forgets will be re-entered
+  straight away.
+
+## 6. Memory map
 
 | Address range | Device |
 |---|---|
 | `0x0000_0000` – `0x1FFF_FFFF` | RAM, 512 MiB |
 | `0xF000_0000` – `0xF000_0FFF` | System registers |
-| `0xF000_1000` – `0xF000_1FFF` | Video chip **[planned]** |
-| `0xF000_2000` – `0xF000_2FFF` | Sound chip **[planned]** |
-| `0xF000_3000` – `0xF000_3FFF` | Input **[planned]** |
-| `0xF000_4000` – `0xF000_4FFF` | Thermal sensor **[planned]** |
+| `0xF000_1000` – `0xF000_1FFF` | Video chip (§10) |
+| `0xF000_2000` – `0xF000_2FFF` | Sound chip (§11) |
+| `0xF000_3000` – `0xF000_3FFF` | Input (§12) |
+| `0xF000_4000` – `0xF000_4FFF` | Thermal sensor (§13) |
 
 Programs are loaded at **`0x0000_1000`**, which is also core 0's reset address.
+Device registers are 64-bit and are never cached.
 
 ### System registers
 
@@ -193,10 +252,9 @@ Programs are loaded at **`0x0000_1000`**, which is also core 0's reset address.
 |---|---|---|---|
 | `0xF000_0000` | `CONSOLE_OUT` | write | The low byte is printed to the host's console |
 | `0xF000_0008` | `CORE1_START` | write | Wakes core 1 with `pc` set to the value written |
+| `0xF000_0010` | `TIMER_INTERVAL` | read/write | Fire TIMER every N ticks (0 = off). Writing restarts the count |
 
-Reads from system registers return 0.
-
-## 6. CPUID [done]
+## 7. CPUID
 
 | Leaf (`rs1`) | Result |
 |---|---|
@@ -207,29 +265,146 @@ Reads from system registers return 0.
 | 4 | Nominal clock speed in Hz (100 000 000) |
 | other | 0 |
 
-## 7. Dual-core operation [done]
+## 8. Dual-core operation
 
-* On reset, core 0 starts running at `0x1000` and core 1 is **parked** (asleep).
-* Writing an address to `CORE1_START` wakes core 1 at that address. Real multi-core
-  PCs use a similar trick: one "bootstrap" core starts first and then wakes the others.
-* The emulator currently steps the cores in **lockstep**: core 0 runs one instruction,
-  then core 1 runs one, and so on. That makes every run repeatable, which is what you
-  want while debugging. A threaded mode is **[planned]**.
-* The machine stops when no core is still running.
+* On reset, core 0 starts at `0x1000` and core 1 is **parked**.
+* Writing an address to `CORE1_START` wakes core 1 there. Real multi-core PCs use a
+  similar trick: one "bootstrap" core starts first and then wakes the others.
+* The cores run in **lockstep**: each tick, core 0 advances, then core 1. Every run is
+  repeatable, which makes debugging much easier.
 
-## 8. Timing [done, simple model]
+## 9. Timing, caches and the bus
 
-Every instruction currently takes 1 cycle. At the nominal 100 MHz that's 100 million
-instructions per second per core. Planned refinements: multi-cycle `mul`/`div`,
-cache-miss penalties, and front-side-bus contention between the two cores.
+The machine advances in **ticks** of the 100 MHz clock. A simple instruction takes one
+tick; slower work makes the core stall before its next instruction:
 
-## 9. Roadmap
+| Cause | Extra ticks |
+|---|---|
+| `mul`, `pmul.h` | 2 |
+| `div`, `divu`, `rem`, `remu` | 19 |
+| Taken branch, jump or `iret` (refilling the pipeline) | 1 |
+| L1 miss that hits L2 | 4 |
+| L2 miss: a cache line from RAM | 12, plus any wait for the bus |
+| Device register access | 4 |
+| Entering an interrupt handler | 2 |
 
-1. **[done]** Core ISA, dual-core lockstep machine, assembler, command-line debugger.
-2. **[planned]** Cache simulator: private L1 and 1 MB L2 per core, hit/miss statistics.
-3. **[planned]** Video chip: 640×360 framebuffer plus a blitter, scaled 3× to 1080p.
-4. **[planned]** Input and sound chips.
-5. **[planned]** Graphical debugger: registers, memory, caches and bus traffic, live.
-6. **[planned]** Thermal model that throttles the clock when both cores run flat out.
-7. **[planned]** First games: Pong, then something bigger.
-8. **[planned]** SIMD unit, interrupts, threaded dual-core mode.
+**Caches.** Each core has its own caches. They're set-associative with 64-byte lines
+and least-recently-used replacement:
+
+| Cache | Size | Ways |
+|---|---|---|
+| L1 instruction | 16 KiB | 4 |
+| L1 data | 16 KiB | 8 |
+| L2 (unified) | 1 MiB | 8 |
+
+The simulator tracks tags only, since data always lives in RAM. So caches change
+*timing*, never results, and there are no coherence problems between the cores.
+
+**The front-side bus.** Every cache-line transfer to or from RAM occupies the shared
+bus for 4 ticks. If the other core or the blitter is using it, the request waits. The
+debugger reports how often that happened.
+
+**Sleeping.** When neither core is running (all waiting, parked or halted), nothing
+can change until the next VBLANK or timer event, so the emulator skips straight to it.
+
+## 10. Video chip
+
+* **Screen:** 640 × 360 pixels, 8 bits each. A pixel is an index into a 256-colour
+  palette. 360 lines scale exactly 3× to 1080p.
+* **Framebuffer:** ordinary RAM at `FB_BASE` (default `0x0100_0000`, 16 MiB), one byte
+  per pixel, rows top to bottom, 640 bytes per row.
+* **Default palette:** 0–15 are the classic VGA colours, 16–231 a 6×6×6 colour cube,
+  232–255 a grey ramp. Every entry can be changed.
+* **VBLANK:** a frame completes every 1 666 666 ticks (60 Hz). `FRAME` counts up and
+  the VBLANK interrupt is raised.
+
+| Offset | Register | Access | Meaning |
+|---|---|---|---|
+| `0x000` | `FB_BASE` | r/w | RAM address of the framebuffer |
+| `0x008` | `FRAME` | r | Frames completed |
+| `0x010` | `WIDTH` | r | 640 |
+| `0x018` | `HEIGHT` | r | 360 |
+| `0x040` | `BLT_X` | w | Blitter destination x (signed: may be off-screen) |
+| `0x048` | `BLT_Y` | w | Blitter destination y (signed) |
+| `0x050` | `BLT_W` | w | Width |
+| `0x058` | `BLT_H` | w | Height |
+| `0x060` | `BLT_COLOR` | w | Fill colour (palette index) |
+| `0x068` | `BLT_SRC` | w | Source pixels in RAM, for copies |
+| `0x070` | `BLT_STRIDE` | w | Bytes per source row, for copies |
+| `0x078` | `BLT_CMD` | w | Run a command: 1 fill, 2 copy (colour 0 transparent), 3 copy opaque |
+| `0x400`–`0x7FF` | `PALETTE` | r/w | 256 entries of 32-bit `0x00RRGGBB` |
+
+**The blitter** runs a whole rectangle operation as soon as `BLT_CMD` is written,
+clipped to the screen. Its writes occupy the front-side bus (8 bytes per tick), so a
+big blit briefly slows the cores' RAM accesses.
+
+## 11. Sound chip
+
+Four voices, mixed to mono at 48 kHz. Voice `n`'s registers start at
+`0xF000_2000 + n × 0x20`:
+
+| Offset | Register | Meaning |
+|---|---|---|
+| `+0x00` | `FREQ` | Pitch in Hz (up to 20 000) |
+| `+0x08` | `VOLUME` | 0 (silent) to 255 |
+| `+0x10` | `WAVE` | 0 square, 1 triangle, 2 sawtooth, 3 noise |
+| `+0x18` | `DURATION` | Writing starts the note; it lasts this many ms (0 = until volume is set to 0) |
+
+## 12. Input
+
+| Address | Meaning |
+|---|---|
+| `0xF000_3000` | Player 1's buttons |
+| `0xF000_3008` | Player 2's buttons |
+
+| Bit | Button |
+|---|---|
+| 0 | Up |
+| 1 | Down |
+| 2 | Left |
+| 3 | Right |
+| 4 | A |
+| 5 | B |
+| 6 | Start |
+| 7 | Select |
+
+## 13. Thermal model
+
+The package is modelled as one lump with heat capacity *C* = 5.5 J/°C and thermal
+resistance *R* = 0.55 °C/W to 35 °C air (Newton's law of cooling, solved exactly each
+step):
+
+```
+C · dT/dt = P − (T − 35 °C) / R
+P = 12 W (bus and caches) + 8 W per idle core + 55 W per busy core
+```
+
+Both cores flat out draw 122 W and would settle at about 102 °C. At **95 °C** the chip
+**throttles**: like the Pentium D's clock modulation, the cores only run on every
+other tick until it cools to **88 °C**. A single busy core settles around 76 °C, and
+idle cores around 50 °C.
+
+| Address | Meaning |
+|---|---|
+| `0xF000_4000` | Temperature in hundredths of a °C |
+| `0xF000_4008` | 1 while throttling |
+
+## 14. Roadmap
+
+Done:
+
+* Instruction set, dual-core lockstep machine, assembler, debugger
+* Caches, timing model, front-side bus contention
+* Interrupts, `wfi`, timer
+* Thermal model with throttling
+* SIMD (packed integer)
+* Video chip with blitter, sound chip, input
+* The Maia console, and Pong
+
+Ideas for later:
+
+* A graphical debugger showing registers, caches and bus traffic live
+* Sprite and tile hardware, or a second blitter mode for scaling
+* A threaded dual-core mode (faster, but no longer step-for-step repeatable)
+* Faults that call a handler instead of stopping the core
+* More games

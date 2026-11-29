@@ -1,70 +1,120 @@
-# Pulsar D
+# Pulsar D · Maia
 
-**A 1:32 scale model of a 2005 dual-core processor, built in Rust.**
+**A 1:32 scale model of a 2005 dual-core processor, built in Rust, and the games
+console it powers.**
 
-Pulsar D is a software chip inspired by the Intel Pentium D, the first mainstream
-dual-core desktop processor (May 2005). Like the original, it has two 64-bit cores that
-share a front-side bus. Unlike the original, it uses a clean RISC instruction set that's
-easy to read, assemble and learn from, and it comes with its own assembler and debugger.
+**Pulsar D** is a software chip inspired by the Intel Pentium D, the first mainstream
+dual-core desktop processor (May 2005). Two 64-bit cores share a front-side bus, each
+with its own L1 and 1 MiB L2 caches. It has interrupts and packed SIMD maths, and it
+even throttles itself when it gets too hot.
+
+**Maia** is the games system built around it: a Pulsar D plus a video chip with a
+blitter, a four-voice sound chip and two gamepads. Its first game is **Pong**, written
+entirely in Pulsar assembly.
 
 ```
-  ┌──────────────────────── Pulsar D ────────────────────────┐
-  │   ┌──────────┐                          ┌──────────┐     │
-  │   │  core 0  │                          │  core 1  │     │
-  │   │ 16 × 64b │                          │ 16 × 64b │     │
-  │   └────┬─────┘                          └────┬─────┘     │
-  │════════╧══════════ front-side bus ═══════════╧═══════════│
-  │      │               │                │                  │
-  │  512 MiB RAM    system registers   video · sound · input │
-  │                 (console, core 1)       (coming soon)    │
-  └──────────────────────────────────────────────────────────┘
+  ┌───────────────────────── Maia ─────────────────────────────┐
+  │  ┌────────────────────── Pulsar D ─────────────────────┐   │
+  │  │  ┌──────────────┐                ┌──────────────┐   │   │
+  │  │  │    core 0    │                │    core 1    │   │   │
+  │  │  │  L1I · L1D   │                │  L1I · L1D   │   │   │
+  │  │  │  1 MiB L2    │                │  1 MiB L2    │   │   │
+  │  │  └──────┬───────┘                └──────┬───────┘   │   │
+  │  └═════════╧══════ front-side bus ═════════╧═══════════┘   │
+  │      │            │              │           │             │
+  │  512 MiB RAM   video chip    sound chip    input           │
+  │               640×360, blitter  4 voices   2 gamepads      │
+  └────────────────────────────────────────────────────────────┘
 ```
 
 | | Pentium D 840 (2005) | Pulsar D |
 |---|---|---|
 | Cores | 2 | 2, sharing a front-side bus |
-| Clock | 3.2 GHz | 100 MHz per core (1:32 scale) |
+| Clock | 3.2 GHz | 100 MHz (1:32 scale) |
 | Registers | 16 × 64-bit | 16 × 64-bit |
 | Instructions | x86-64, variable length | Pulsar RISC, fixed 4 bytes |
-| L2 cache | 1 MB per core | 1 MB per core (simulated, planned) |
-| RAM | DDR2 | 512 MiB |
+| L2 cache | 1 MB per core | 1 MiB per core |
+| SIMD | MMX / SSE3 | MMX-style packed integer maths |
+| Heat | 130 W, throttles when hot | Simulated, throttles when hot |
 
 The full architecture is in **[SPEC.md](SPEC.md)**.
 
-## Quick start
+## Play Pong
 
-You'll need Rust ([rustup.rs](https://rustup.rs)).
+You'll need Rust ([rustup.rs](https://rustup.rs)). For sound on Linux you also need
+the ALSA headers:
+
+```sh
+sudo apt install libasound2-dev pkg-config     # Pop!_OS, Ubuntu, Debian
+```
+
+Then:
 
 ```sh
 git clone https://github.com/Fitz194/pulsar.git
 cd pulsar
-cargo run --release -p pulsar-debugger -- run examples/hello.s
+cargo run --release -p maia -- examples/pong.s
 ```
 
-```text
-Hello from the Pulsar D!
+(No ALSA? Add `--no-default-features` after `-p maia` to build without sound.)
 
-── Pulsar D stopped after 131 ticks ──
-   core 0: halted              131 instructions
-   core 1: parked                0 instructions
+On the title screen press **1** to play against the computer, or **2** for two
+players. First to 9 wins.
+
+| | Player 1 | Player 2 |
+|---|---|---|
+| Move | W / S | ↑ / ↓ |
+| Start | 1 (or Enter) | 2 |
+
+Esc quits. `--scale 4` gives a bigger window, and `--mute` turns the sound off.
+
+In one-player mode, **core 0** runs the game and **core 1** is your opponent: it runs
+its own loop, reads the ball's position from shared memory and steers the right-hand
+paddle. Both cores sleep with `wfi` between frames, so Pong uses only a few percent
+of the chip. The window title shows the load and the chip's temperature.
+
+### All the controls
+
+| | Player 1 | Player 2 |
+|---|---|---|
+| Directions | W A S D | Arrow keys |
+| A / B | Space / Left Shift | Right Shift / Right Ctrl |
+| Start | 1 or Enter | 2 |
+| Select | Tab | Backspace |
+
+### Headless mode
+
+Maia can also run without a window, which is useful for testing and screenshots:
+
+```sh
+cargo run --release -p maia -- examples/pong.s --headless --frames 600 \
+    --input "130:1" --screenshot pong.png --screenshots 80,330
 ```
 
-### Example programs
+`--input` scripts key presses by frame: `"130:1,200-260:s"` presses 1 on frame 130,
+then holds S from frame 200 to 260.
+
+## Other example programs
+
+These run in the terminal with the debugger (below):
 
 | File | What it shows |
 |---|---|
-| [`examples/hello.s`](examples/hello.s) | Printing a string, one byte at a time |
-| [`examples/fibonacci.s`](examples/fibonacci.s) | Loops, subroutines and printing numbers in decimal |
-| [`examples/cpuid.s`](examples/cpuid.s) | Asking the chip who it is (`PULSAR D`, model `0x0505`) |
-| [`examples/dual_core.s`](examples/dual_core.s) | Both cores splitting a job and combining results with compare-and-swap |
+| [`hello.s`](examples/hello.s) | Printing a string, one byte at a time |
+| [`fibonacci.s`](examples/fibonacci.s) | Loops, subroutines and printing numbers in decimal |
+| [`cpuid.s`](examples/cpuid.s) | Asking the chip who it is (`PULSAR D`, model `0x0505`) |
+| [`dual_core.s`](examples/dual_core.s) | Both cores splitting a job and combining results with compare-and-swap |
+| [`interrupts.s`](examples/interrupts.s) | A timer interrupt every 10 ms, with a handler and `iret` |
+| [`pong.s`](examples/pong.s) | The game (run it with Maia) |
 
 ## The debugger
 
 ```sh
+cargo run --release -p pulsar-debugger -- run examples/hello.s
 cargo run --release -p pulsar-debugger -- debug examples/dual_core.s
 ```
 
-Step through a program one tick at a time and watch both cores work:
+`debug` lets you step through a program one tick at a time and watch both cores:
 
 ```text
 (pulsar) s
@@ -73,21 +123,21 @@ core 0 running
 core 1 parked
 ```
 
-Each line shows the address, the real machine instruction, and the source line it
-came from, so you can see exactly how pseudo-instructions like `li` expand.
+Each line shows the address, the real machine instruction, and the source line it came
+from, so you can see exactly how pseudo-instructions like `li` expand.
 
 | Command | Does |
 |---|---|
-| `s [n]` | Step `n` ticks (each tick runs one instruction on every running core) |
+| `s [n]` | Step `n` ticks |
 | `c` | Continue until the chip stops or hits a breakpoint |
 | `b <label\|addr>` | Toggle a breakpoint |
-| `r` | Show both cores' registers side by side |
+| `r` | Both cores' registers and control registers, side by side |
 | `d [where] [n]` | Disassemble |
 | `m <where> [n]` | Hex dump memory |
-| `i` | Statistics |
+| `i` | Statistics: cache hit rates, stalls, bus contention, temperature, interrupts |
 | `q` | Quit |
 
-Other modes: `run` (run to completion) and `dis` (show the assembled program).
+The `dis` mode shows the whole assembled program.
 
 ## Writing programs
 
@@ -103,38 +153,44 @@ start:
 
 * Registers: `r0` (always zero) to `r15`, with aliases `zero`, `sp` (r14) and `lr` (r15).
 * Memory operands: `[r1]`, `[r1 + 8]`, `[sp - 16]`.
-* Handy pseudo-instructions: `li`, `la`, `mov`, `j`, `call`, `ret`, `beqz`, `bnez`,
-  `push`, `pop`, and more.
+* Control registers by name: `csrw imask, r1`, `csrr r2, ipend`.
+* Pseudo-instructions: `li`, `la`, `mov`, `neg`, `j`, `call`, `ret`, `jr`, `beqz`,
+  `bnez`, `bgt`, `ble`, `push`, `pop`.
 * Directives: `.equ`, `.org`, `.align`, `.byte`, `.half`, `.word`, `.dword`,
   `.ascii`, `.asciz`, `.space`.
 
-See the docs at the top of [`crates/pulsar-asm/src/lib.rs`](crates/pulsar-asm/src/lib.rs)
-for the full list.
+A minimal Maia game loop:
+
+```asm
+    li   r1, 1               ; VBLANK
+    csrw imask, r1
+frame:
+    wfi                      ; sleep until the next frame
+    csrw ipend, r1           ; acknowledge it
+    ; ... read input, update, draw with the blitter ...
+    j    frame
+```
 
 ## Project layout
 
 ```
 crates/
-  pulsar-core/      the chip: instruction set, cores, bus, dual-core machine, disassembler
-  pulsar-asm/       the assembler (plus tests that run every example program)
+  pulsar-core/      the chip and the Maia hardware: instruction set, cores, caches,
+                    bus, video, sound, thermal model, machine, disassembler
+  pulsar-asm/       the assembler, plus tests that run every example (and play Pong)
   pulsar-debugger/  command-line runner and step-through debugger
+  maia/             the console: window, keyboard, sound, headless mode
 examples/           Pulsar assembly programs
 SPEC.md             the architecture specification
 ```
-
-## Roadmap
-
-- [x] Instruction set, dual-core lockstep machine, assembler, debugger
-- [ ] Cache simulator: L1 and 1 MB L2 per core, hit/miss statistics
-- [ ] Video chip: 640×360 framebuffer and blitter, scaled 3× to 1080p
-- [ ] Input and sound chips
-- [ ] Graphical debugger with live registers, caches and bus traffic
-- [ ] Thermal model (it *was* a Pentium D, after all)
-- [ ] Games: Pong first, then something bigger
-- [ ] SIMD unit, interrupts, threaded dual-core mode
 
 ## Testing
 
 ```sh
 cargo test
 ```
+
+The Pong tests boot the game on a headless Maia and play it with a scripted player
+that reads the ball's position from the console's RAM. They check that a good player
+can beat the computer, that two-player mode and rematches work, and that the game
+sleeps between frames.
