@@ -700,6 +700,7 @@ name = "maia"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "pleione",
  "pulsar-asm",
  "pulsar-core",
  "softbuffer",
@@ -1186,6 +1187,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
+name = "pleione"
+version = "0.1.0"
+dependencies = [
+ "pulsar-asm",
+ "pulsar-core",
+]
+
+[[package]]
 name = "polling"
 version = "3.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1232,6 +1241,7 @@ version = "0.1.0"
 name = "pulsar-debugger"
 version = "0.1.0"
 dependencies = [
+ "pleione",
  "pulsar-asm",
  "pulsar-core",
 ]

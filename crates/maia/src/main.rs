@@ -23,7 +23,11 @@
 //! | Start | 1 (or Enter) | 2 |
 //! | Select | Tab | Backspace |
 //!
-//! Esc quits.
+//! Esc quits (unless the program uses the typing keyboard, as MaiaOS does:
+//! then close the window instead).
+//!
+//! The mouse and the typing keyboard are connected too, and the disk is kept
+//! in a file (`maia-disk.img` unless you choose another with `--disk`).
 
 #[cfg(feature = "audio")]
 mod audio;
@@ -35,21 +39,23 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use pulsar_core::disk::Disk;
 use pulsar_core::sound::SAMPLE_RATE;
 use pulsar_core::video::{FB_BYTES, HEIGHT, WIDTH};
-use pulsar_core::{button, Config, Cooler, CoreState, Machine, RESET_VECTOR};
+use pulsar_core::{button, keycode, Config, Cooler, CoreState, Machine, RESET_VECTOR};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
+use winit::event::MouseButton;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 const USAGE: &str = "\
-Maia games console (Pulsar D)
+Maia (Pulsar D)
 
 usage:
-  maia <program.s | program.bin> [options]
+  maia <program.s | program.ple | directory of .ple files | program.bin> [options]
 
 options:
   --scale N             starting window size, 1 to 6 times 640x360 (default 2)
@@ -60,8 +66,15 @@ options:
   --frames N            stop after N frames (headless default: 600)
   --screenshot FILE     save the last frame as a PNG
   --screenshots LIST    also save frames in LIST (e.g. 30,120) as FILE_<frame>.png
-  --input SCRIPT        scripted key presses, e.g. \"10:1,40-90:s\"
-                        (frame or frame range : key name)
+  --disk FILE           the disk image (default maia-disk.img; created when
+                        something is first saved)
+  --input SCRIPT        scripted input, comma separated, each starting with a
+                        frame or frame range:
+                          10:1  40-90:s        hold a gamepad key
+                          50:type:hello        type text
+                          60:key:enter         press enter, backspace, up...
+                          70:click:320,180     click the left mouse button there
+                          80-99:drag:100,50    hold the left button, moving there
 ";
 
 /// A key as the character or name it produces (its "logical" key).
@@ -178,8 +191,19 @@ fn keys_for(
     })
 }
 
+/// One scripted input event.
+#[derive(Clone, Debug)]
+enum Scripted {
+    Button(usize, u8),
+    Type(String),
+    Key(u8),
+    Click(u64, u64),
+    Drag(u64, u64),
+}
+
 struct Options {
     program: String,
+    disk: String,
     cooler: Cooler,
     clock_mhz: u64,
     scale: usize,
@@ -188,13 +212,14 @@ struct Options {
     frames: Option<u64>,
     screenshot: Option<String>,
     screenshots: Vec<u64>,
-    script: Vec<(u64, u64, usize, u8)>,
+    script: Vec<(u64, u64, Scripted)>,
 }
 
 fn parse_args() -> Result<Options, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut o = Options {
         program: String::new(),
+        disk: "maia-disk.img".into(),
         cooler: Cooler::Stock,
         clock_mhz: 100,
         scale: 2,
@@ -240,6 +265,7 @@ fn parse_args() -> Result<Options, String> {
                 )
             }
             "--screenshot" => o.screenshot = Some(value(&mut i, "--screenshot")?),
+            "--disk" => o.disk = value(&mut i, "--disk")?,
             "--screenshots" => {
                 for f in value(&mut i, "--screenshots")?.split(',') {
                     o.screenshots
@@ -259,32 +285,172 @@ fn parse_args() -> Result<Options, String> {
     Ok(o)
 }
 
-/// Parses `"10:1,40-90:s"` into (first frame, last frame, player, button).
-fn parse_script(s: &str) -> Result<Vec<(u64, u64, usize, u8)>, String> {
+/// Key names a script can press with `key:` (keys that don't type a character).
+fn named_keycode(name: &str) -> Option<u8> {
+    Some(match name {
+        "enter" => keycode::ENTER,
+        "backspace" => keycode::BACKSPACE,
+        "tab" => keycode::TAB,
+        "escape" | "esc" => keycode::ESCAPE,
+        "up" => keycode::UP,
+        "down" => keycode::DOWN,
+        "left" => keycode::LEFT,
+        "right" => keycode::RIGHT,
+        "delete" => keycode::DELETE,
+        "home" => keycode::HOME,
+        "end" => keycode::END,
+        "space" => b' ',
+        _ => return None,
+    })
+}
+
+fn parse_point(s: &str) -> Option<(u64, u64)> {
+    let (x, y) = s
+        .split_once(';')
+        .or_else(|| s.split_once(' '))
+        .or_else(|| s.split_once('/'))?;
+    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+}
+
+/// Parses a `--input` script (see the usage text).
+fn parse_script(s: &str) -> Result<Vec<(u64, u64, Scripted)>, String> {
     let mut out = Vec::new();
-    for item in s.split(',').filter(|t| !t.trim().is_empty()) {
-        let (frames, key) = item
-            .split_once(':')
+    // Points are written x,y, so join "click:100" + "50" back together first.
+    let mut items: Vec<String> = Vec::new();
+    for part in s.split(',') {
+        let is_continuation = !part.contains(':') && part.trim().parse::<u64>().is_ok();
+        match items.last_mut() {
+            Some(last) if is_continuation => {
+                last.push(';');
+                last.push_str(part.trim());
+            }
+            _ => items.push(part.to_string()),
+        }
+    }
+    for item in items.iter().filter(|t| !t.trim().is_empty()) {
+        let mut parts = item.splitn(3, ':');
+        let frames = parts.next().unwrap_or("");
+        let what = parts
+            .next()
             .ok_or(format!("bad input `{item}`: expected frame:key"))?;
-        let (a, b) = match frames.split_once('-') {
-            Some((a, b)) => (a, b),
-            None => (frames, frames),
-        };
+        let arg = parts.next();
+        let (a, b) = frames.split_once('-').unwrap_or((frames, frames));
         let parse = |x: &str| {
             x.trim()
                 .parse::<u64>()
                 .map_err(|_| format!("bad frame in `{item}`"))
         };
-        let &(_, _, _, player, bit) = KEYS
-            .iter()
-            .find(|k| k.0 == key.trim().to_ascii_lowercase())
-            .ok_or(format!("unknown key `{key}`"))?;
-        out.push((parse(a)?, parse(b)?, player, bit));
+        let event = match (what.trim(), arg) {
+            ("type", Some(text)) => Scripted::Type(text.to_string()),
+            ("key", Some(name)) => Scripted::Key(
+                named_keycode(&name.trim().to_ascii_lowercase())
+                    .ok_or(format!("unknown key `{name}`"))?,
+            ),
+            ("click", Some(p)) => {
+                let (x, y) = parse_point(p).ok_or(format!("bad point in `{item}`"))?;
+                Scripted::Click(x, y)
+            }
+            ("drag", Some(p)) => {
+                let (x, y) = parse_point(p).ok_or(format!("bad point in `{item}`"))?;
+                Scripted::Drag(x, y)
+            }
+            (key, None) => {
+                let &(_, _, _, player, bit) = KEYS
+                    .iter()
+                    .find(|k| k.0 == key.to_ascii_lowercase())
+                    .ok_or(format!("unknown key `{key}`"))?;
+                Scripted::Button(player, bit)
+            }
+            _ => return Err(format!("bad input `{item}`")),
+        };
+        out.push((parse(a)?, parse(b)?, event));
     }
     Ok(out)
 }
 
+/// Applies the script for one frame (headless mode).
+fn apply_script(m: &mut Machine, script: &[(u64, u64, Scripted)], frame: u64) {
+    let mut input = [0u8; 2];
+    let mut buttons = 0u8;
+    for (a, b, event) in script {
+        let active = (*a..=*b).contains(&frame);
+        match event {
+            Scripted::Button(player, bit) if active => input[*player] |= bit,
+            Scripted::Type(text) if frame == *a => m.bus.type_text(text),
+            Scripted::Key(code) if frame == *a => m.bus.type_key(*code),
+            // A click: move there and press on its frame, release 3 frames later.
+            Scripted::Click(x, y) if (*a..*a + 3).contains(&frame) => {
+                m.bus.mouse = (*x, *y);
+                buttons |= 1;
+            }
+            Scripted::Click(x, y) if frame == *a + 3 => m.bus.mouse = (*x, *y),
+            Scripted::Drag(x, y) if active => {
+                // Glide from where the mouse is towards (x, y) while held.
+                let (mx, my) = m.bus.mouse;
+                let left = (b - frame + 1) as i64;
+                let step =
+                    |from: u64, to: u64| (from as i64 + (to as i64 - from as i64) / left) as u64;
+                m.bus.mouse = (step(mx, *x), step(my, *y));
+                buttons |= 1;
+            }
+            _ => {}
+        }
+    }
+    m.bus.input = input;
+    m.bus.mouse_buttons = buttons;
+}
+
+/// Loads the disk image, if there is one.
+fn load_disk(m: &mut Machine, path: &str) {
+    if let Ok(bytes) = std::fs::read(path) {
+        m.bus.disk = Disk::from_bytes(bytes);
+    }
+}
+
+/// Saves the disk image if anything was written to it.
+fn save_disk(m: &mut Machine, path: &str) {
+    if m.bus.disk.dirty {
+        match std::fs::write(path, m.bus.disk.bytes()) {
+            Ok(()) => m.bus.disk.dirty = false,
+            Err(e) => eprintln!("can't save the disk to {path}: {e}"),
+        }
+    }
+}
+
+/// Local time in seconds since 1970, for the real-time clock.
+fn local_time() -> u64 {
+    let utc = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Ask the system for its UTC offset (e.g. "+0100"); assume UTC otherwise.
+    let offset = std::process::Command::new("date")
+        .arg("+%z")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|z| {
+            let z = z.trim();
+            let sign = if z.starts_with('-') { -1 } else { 1 };
+            let digits = z.trim_start_matches(['+', '-']);
+            let (h, m) = (
+                digits.get(0..2)?.parse::<i64>().ok()?,
+                digits.get(2..4)?.parse::<i64>().ok()?,
+            );
+            Some(sign * (h * 3600 + m * 60))
+        })
+        .unwrap_or(0);
+    (utc as i64 + offset) as u64
+}
+
 fn load_program(m: &mut Machine, path: &str) -> Result<(), String> {
+    // A Pleione program: one .ple file, or a directory of them (like maiaos/).
+    if path.ends_with(".ple") || std::path::Path::new(path).is_dir() {
+        let image = pleione::build_path(std::path::Path::new(path))?;
+        return m
+            .load(image.base, &image.bytes)
+            .map_err(|_| "program too big".to_string());
+    }
     if path.ends_with(".s") || path.ends_with(".asm") {
         let source =
             std::fs::read_to_string(path).map_err(|e| format!("can't read {path}: {e}"))?;
@@ -327,13 +493,7 @@ fn headless(m: &mut Machine, o: &Options) -> ExitCode {
     let mut loud_frames = 0;
 
     for frame in 1..=frames {
-        let mut input = [0u8; 2];
-        for &(a, b, player, bit) in &o.script {
-            if (a..=b).contains(&frame) {
-                input[player] |= bit;
-            }
-        }
-        m.bus.input = input;
+        apply_script(m, &o.script, frame);
         m.run_frame();
         flush_console(m);
         report_faults(m, &mut faults);
@@ -363,6 +523,7 @@ fn headless(m: &mut Machine, o: &Options) -> ExitCode {
         }
     }
 
+    save_disk(m, &o.disk);
     let secs = start.elapsed().as_secs_f64();
     eprintln!(
         "{frames} frames ({:.1} s of console time) in {secs:.2} s; {} instructions; {:.1} °C; sound in {loud_frames} frames",
@@ -399,6 +560,10 @@ struct App<'a> {
     frames_since: u32,
     busy_since: u64,
     error: Option<String>,
+    /// Where the picture sits in the window: x, y, width, height.
+    layout: (f64, f64, f64, f64),
+    cursor_hidden: bool,
+    last_save: Instant,
 }
 
 const FRAME_TIME: Duration = Duration::from_nanos(16_666_667);
@@ -421,6 +586,18 @@ impl App<'_> {
             a.push(&self.samples);
         }
         self.m.bus.video.render(self.m.bus.ram(), &mut self.fb);
+
+        // Once the program draws its own mouse pointer, hide the host's.
+        if self.m.bus.mouse_used && !self.cursor_hidden {
+            if let Some(w) = &self.window {
+                w.set_cursor_visible(false);
+            }
+            self.cursor_hidden = true;
+        }
+        if self.last_save.elapsed().as_secs() >= 5 {
+            save_disk(self.m, &self.o.disk);
+            self.last_save = Instant::now();
+        }
 
         self.frames_since += 1;
         if self.last_report.elapsed().as_secs_f64() >= 1.0 {
@@ -469,6 +646,7 @@ impl App<'_> {
         let out_w = ((WIDTH as f64 * scale) as usize).clamp(1, w);
         let out_h = ((HEIGHT as f64 * scale) as usize).clamp(1, h);
         let (ox, oy) = ((w - out_w) / 2, (h - out_h) / 2);
+        self.layout = (ox as f64, oy as f64, out_w as f64, out_h as f64);
         let src_x: Vec<usize> = (0..out_w).map(|x| x * WIDTH / out_w).collect();
         buf.fill(0);
         for y in 0..out_h {
@@ -524,13 +702,46 @@ impl ApplicationHandler for App<'_> {
             WindowEvent::KeyboardInput { event, .. } => {
                 if std::env::var_os("MAIA_DEBUG_KEYS").is_some() {
                     eprintln!(
-                        "key: {:?} {:?} {:?}",
-                        event.physical_key, event.logical_key, event.state
+                        "key: {:?} {:?} {:?} {:?}",
+                        event.physical_key, event.logical_key, event.text, event.state
                     );
                 }
                 let down = event.state == ElementState::Pressed;
-                if down && event.logical_key == Key::Named(NamedKey::Escape) {
+                if down
+                    && event.logical_key == Key::Named(NamedKey::Escape)
+                    && !self.m.bus.keys_used
+                {
                     event_loop.exit();
+                }
+                // The typing keyboard (repeats included).
+                if down {
+                    let named = match &event.logical_key {
+                        Key::Named(NamedKey::Enter) => Some(keycode::ENTER),
+                        Key::Named(NamedKey::Backspace) => Some(keycode::BACKSPACE),
+                        Key::Named(NamedKey::Tab) => Some(keycode::TAB),
+                        Key::Named(NamedKey::Escape) => Some(keycode::ESCAPE),
+                        Key::Named(NamedKey::ArrowUp) => Some(keycode::UP),
+                        Key::Named(NamedKey::ArrowDown) => Some(keycode::DOWN),
+                        Key::Named(NamedKey::ArrowLeft) => Some(keycode::LEFT),
+                        Key::Named(NamedKey::ArrowRight) => Some(keycode::RIGHT),
+                        Key::Named(NamedKey::Delete) => Some(keycode::DELETE),
+                        Key::Named(NamedKey::Home) => Some(keycode::HOME),
+                        Key::Named(NamedKey::End) => Some(keycode::END),
+                        _ => None,
+                    };
+                    match (named, &event.text) {
+                        (Some(code), _) => self.m.bus.type_key(code),
+                        (None, Some(text)) => {
+                            for b in text.bytes().filter(|b| (32..127).contains(b)) {
+                                self.m.bus.type_key(b);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // The gamepads.
+                if event.repeat {
+                    return;
                 }
                 for &(_, _, _, player, bit) in keys_for(&event) {
                     if down {
@@ -541,8 +752,31 @@ impl ApplicationHandler for App<'_> {
                     }
                 }
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                let (ox, oy, w, h) = self.layout;
+                if w > 0.0 && h > 0.0 {
+                    let x = ((position.x - ox) * WIDTH as f64 / w).clamp(0.0, WIDTH as f64 - 1.0);
+                    let y = ((position.y - oy) * HEIGHT as f64 / h).clamp(0.0, HEIGHT as f64 - 1.0);
+                    self.m.bus.mouse = (x as u64, y as u64);
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let bit = match button {
+                    MouseButton::Left => 1,
+                    MouseButton::Right => 2,
+                    _ => 0,
+                };
+                if state == ElementState::Pressed {
+                    self.m.bus.mouse_buttons |= bit;
+                } else {
+                    self.m.bus.mouse_buttons &= !bit;
+                }
+            }
             // Don't leave keys stuck down if the window loses focus mid-press.
-            WindowEvent::Focused(false) => self.input = [0; 2],
+            WindowEvent::Focused(false) => {
+                self.input = [0; 2];
+                self.m.bus.mouse_buttons = 0;
+            }
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::Resized(_) => {
                 if let Some(w) = &self.window {
@@ -618,8 +852,13 @@ fn windowed(m: &mut Machine, o: &Options) -> ExitCode {
         frames_since: 0,
         busy_since: 0,
         error: None,
+        layout: (0.0, 0.0, 0.0, 0.0),
+        cursor_hidden: false,
+        last_save: Instant::now(),
     };
-    if let Err(e) = event_loop.run_app(&mut app) {
+    let result = event_loop.run_app(&mut app);
+    save_disk(app.m, &o.disk);
+    if let Err(e) = result {
         eprintln!("window error: {e}");
         return ExitCode::FAILURE;
     }
@@ -658,6 +897,8 @@ fn main() -> ExitCode {
             o.cooler.name()
         );
     }
+    m.bus.rtc_base = local_time();
+    load_disk(&mut m, &o.disk);
     if let Err(e) = load_program(&mut m, &o.program) {
         eprintln!("{e}");
         return ExitCode::FAILURE;

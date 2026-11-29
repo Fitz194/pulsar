@@ -1,0 +1,17 @@
+[package]
+name = "pleione"
+description = "Pleione: a small compiled language for the Pulsar D (MaiaOS is written in it)"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "plc"
+path = "src/main.rs"
+
+[dependencies]
+pulsar-asm = { path = "../pulsar-asm" }
+
+[dev-dependencies]
+pulsar-core = { path = "../pulsar-core" }

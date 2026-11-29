@@ -19,9 +19,9 @@ const USAGE: &str = "\
 Pulsar D debugger
 
 usage:
-  pulsar-debugger run   <program.s> [--max-ticks N]
-  pulsar-debugger debug <program.s>
-  pulsar-debugger dis   <program.s>
+  pulsar-debugger run   <program.s | program.ple | dir> [--max-ticks N]
+  pulsar-debugger debug <program.s | program.ple | dir>
+  pulsar-debugger dis   <program.s | program.ple | dir>
 ";
 
 const HELP: &str = "\
@@ -44,11 +44,23 @@ fn main() -> ExitCode {
         eprint!("{USAGE}");
         return ExitCode::FAILURE;
     };
-    let source = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("can't read {path}: {e}");
-            return ExitCode::FAILURE;
+    // Pleione programs are compiled first; the debugger then shows the
+    // generated assembly as the "source".
+    let source = if path.ends_with(".ple") || std::path::Path::new(path).is_dir() {
+        match pleione::compile_path(std::path::Path::new(path)) {
+            Ok(asm) => asm,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("can't read {path}: {e}");
+                return ExitCode::FAILURE;
+            }
         }
     };
     let image = match assemble(&source) {

@@ -16,6 +16,7 @@ audio = ["dep:cpal"]
 [dependencies]
 pulsar-core = { path = "../pulsar-core" }
 pulsar-asm = { path = "../pulsar-asm" }
+pleione = { path = "../pleione" }
 winit = "0.30"
 softbuffer = "0.4"
 cpal = { version = "0.18", optional = true }

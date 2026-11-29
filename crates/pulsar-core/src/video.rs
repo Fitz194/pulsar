@@ -30,6 +30,15 @@
 //! | 7 | palette offset, added to every non-transparent pixel (for recolouring and hit flashes) |
 //!
 //! Later entries are drawn on top of earlier ones.
+//!
+//! ## Text and clipping
+//!
+//! The blitter has a built-in 3×5 font ROM (ASCII 32–95; lower case is drawn
+//! as upper case). Its `TEXT` command draws a whole zero-terminated string from
+//! RAM in one go, each font cell `BLT_W` pixels square; a newline starts a new
+//! line. Every blitter command is clipped to the clip rectangle
+//! (`CLIP_X0`, `CLIP_Y0`) – (`CLIP_X1`, `CLIP_Y1`), which normally covers the
+//! whole screen. A window manager sets it to a window before drawing inside.
 
 use crate::VIDEO_BASE;
 
@@ -74,6 +83,14 @@ pub mod reg {
     pub const SPR_COUNT: u64 = 0x88;
     /// RAM address of the sprite sheet (16×16 tiles, 256 bytes each).
     pub const SPR_SHEET: u64 = 0x90;
+    /// Clip rectangle for blitter commands: left edge.
+    pub const CLIP_X0: u64 = 0xA0;
+    /// Clip rectangle: top edge.
+    pub const CLIP_Y0: u64 = 0xA8;
+    /// Clip rectangle: right edge (exclusive).
+    pub const CLIP_X1: u64 = 0xB0;
+    /// Clip rectangle: bottom edge (exclusive).
+    pub const CLIP_Y1: u64 = 0xB8;
     /// Start of the palette: 256 entries of 32-bit 0x00RRGGBB.
     pub const PALETTE: u64 = 0x400;
 }
@@ -98,7 +115,24 @@ pub mod blt {
     pub const COPY: u64 = 2;
     /// Copy a sprite, every pixel included.
     pub const COPY_OPAQUE: u64 = 3;
+    /// Draw the zero-terminated string at `BLT_SRC` in `BLT_COLOR`, each font
+    /// cell `BLT_W` pixels square.
+    pub const TEXT: u64 = 4;
 }
+
+/// The font ROM: 3×5 glyphs for ASCII 32–95, 3 bits per row, top row first
+/// (bit 14 is the top-left cell).
+pub const FONT_3X5: [u16; 64] = [
+    0x0000, 0x2482, 0x5a00, 0x5f7d, 0x0000, 0x0000, 0x0000, 0x2400, 0x1491, 0x4494, 0x0aa8, 0x05d0,
+    0x0014, 0x01c0, 0x0002, 0x12a4, 0x7b6f, 0x2c97, 0x73e7, 0x73cf, 0x5bc9, 0x79cf, 0x79ef, 0x7249,
+    0x7bef, 0x7bcf, 0x0410, 0x0414, 0x1511, 0x0e38, 0x4454, 0x72c2, 0x7be7, 0x7bed, 0x6bae, 0x7927,
+    0x6b6e, 0x79a7, 0x79a4, 0x796f, 0x5bed, 0x7497, 0x126f, 0x5bad, 0x4927, 0x5fed, 0x6b6d, 0x7b6f,
+    0x7be4, 0x7b79, 0x6bad, 0x79cf, 0x7492, 0x5b6f, 0x5b6a, 0x5bfd, 0x5aad, 0x5a92, 0x72a7, 0x6926,
+    0x4889, 0x324b, 0x2a00, 0x0007,
+];
+
+/// Longest string the `TEXT` command will draw.
+pub const TEXT_MAX: usize = 1024;
 
 /// The classic 16 VGA text colours, then a 6×6×6 colour cube, then 24 greys.
 fn default_palette() -> [u32; 256] {
@@ -136,6 +170,7 @@ pub struct Video {
     pub spr_table: u64,
     pub spr_count: u64,
     pub spr_sheet: u64,
+    clip: [i64; 4],
     /// Blitter commands run so far.
     pub blits: u64,
     /// Pixels written by the blitter so far.
@@ -164,6 +199,7 @@ impl Video {
             spr_table: 0,
             spr_count: 0,
             spr_sheet: 0,
+            clip: [0, 0, WIDTH as i64, HEIGHT as i64],
             blits: 0,
             blit_pixels: 0,
         }
@@ -179,6 +215,10 @@ impl Video {
             reg::SPR_TABLE => self.spr_table,
             reg::SPR_COUNT => self.spr_count,
             reg::SPR_SHEET => self.spr_sheet,
+            reg::CLIP_X0 => self.clip[0] as u64,
+            reg::CLIP_Y0 => self.clip[1] as u64,
+            reg::CLIP_X1 => self.clip[2] as u64,
+            reg::CLIP_Y1 => self.clip[3] as u64,
             o if (reg::PALETTE..reg::PALETTE + 0x400).contains(&o) => {
                 let mut bytes = [0u8; 8];
                 for (k, b) in bytes.iter_mut().enumerate().take(size as usize) {
@@ -209,6 +249,10 @@ impl Video {
             reg::SPR_TABLE => self.spr_table = value,
             reg::SPR_COUNT => self.spr_count = value.min(sprite::MAX),
             reg::SPR_SHEET => self.spr_sheet = value,
+            reg::CLIP_X0 => self.clip[0] = (value as i64).clamp(0, WIDTH as i64),
+            reg::CLIP_Y0 => self.clip[1] = (value as i64).clamp(0, HEIGHT as i64),
+            reg::CLIP_X1 => self.clip[2] = (value as i64).clamp(0, WIDTH as i64),
+            reg::CLIP_Y1 => self.clip[3] = (value as i64).clamp(0, HEIGHT as i64),
             o if (reg::PALETTE..reg::PALETTE + 0x400).contains(&o) => {
                 for k in 0..size as u64 {
                     let at = (o - reg::PALETTE + k) as usize;
@@ -226,12 +270,17 @@ impl Video {
         0
     }
 
-    /// Runs a blitter command, clipped to the screen. Returns pixels written.
+    /// Runs a blitter command, clipped to the clip rectangle. Returns pixels
+    /// written.
     fn blit(&mut self, cmd: u64, ram: &mut [u8]) -> u64 {
-        let x0 = self.blt_x.max(0);
-        let y0 = self.blt_y.max(0);
-        let x1 = self.blt_x.saturating_add(self.blt_w).min(WIDTH as i64);
-        let y1 = self.blt_y.saturating_add(self.blt_h).min(HEIGHT as i64);
+        if cmd == blt::TEXT {
+            return self.text(ram);
+        }
+        let [cx0, cy0, cx1, cy1] = self.clip;
+        let x0 = self.blt_x.max(cx0);
+        let y0 = self.blt_y.max(cy0);
+        let x1 = self.blt_x.saturating_add(self.blt_w).min(cx1);
+        let y1 = self.blt_y.saturating_add(self.blt_h).min(cy1);
         if x1 <= x0 || y1 <= y0 {
             return 0;
         }
@@ -264,6 +313,62 @@ impl Video {
                 _ => return 0,
             }
         }
+        self.blit_pixels += written;
+        written
+    }
+
+    /// Fills one clipped square of the font (used by the TEXT command).
+    fn text_cell(&self, ram: &mut [u8], x: i64, y: i64, size: i64) -> u64 {
+        let [cx0, cy0, cx1, cy1] = self.clip;
+        let (x0, y0) = (x.max(cx0), y.max(cy0));
+        let (x1, y1) = ((x + size).min(cx1), (y + size).min(cy1));
+        if x1 <= x0 || y1 <= y0 {
+            return 0;
+        }
+        let fb = self.fb_base as usize;
+        for row in y0..y1 {
+            let at = fb + row as usize * WIDTH;
+            ram[at + x0 as usize..at + x1 as usize].fill(self.blt_color);
+        }
+        ((x1 - x0) * (y1 - y0)) as u64
+    }
+
+    /// The TEXT command: a whole string from the font ROM.
+    fn text(&mut self, ram: &mut [u8]) -> u64 {
+        let fb = self.fb_base as usize;
+        if fb.checked_add(FB_BYTES).is_none_or(|end| end > ram.len()) {
+            return 0;
+        }
+        let size = self.blt_w.clamp(1, 16);
+        let (mut x, mut y) = (self.blt_x, self.blt_y);
+        let mut written = 0;
+        let start = self.blt_src as usize;
+        for i in 0..TEXT_MAX {
+            let Some(&c) = ram.get(start.wrapping_add(i)) else {
+                break;
+            };
+            match c {
+                0 => break,
+                b'\n' => {
+                    x = self.blt_x;
+                    y += 6 * size;
+                    continue;
+                }
+                _ => {}
+            }
+            let c = c.to_ascii_uppercase();
+            if (32..96).contains(&c) {
+                let glyph = FONT_3X5[(c - 32) as usize];
+                for bit in 0..15 {
+                    if glyph >> (14 - bit) & 1 == 1 {
+                        let (gx, gy) = ((bit % 3) as i64, (bit / 3) as i64);
+                        written += self.text_cell(ram, x + gx * size, y + gy * size, size);
+                    }
+                }
+            }
+            x += 4 * size;
+        }
+        self.blits += 1;
         self.blit_pixels += written;
         written
     }
@@ -431,6 +536,44 @@ mod tests {
         assert_eq!(at(131, 51), v.palette[7]);
         assert_eq!(at(100, 50), 0);
         assert_eq!(at(0, 0), 0, "hidden and off-screen sprites draw nothing");
+    }
+
+    #[test]
+    fn text_command_and_clipping() {
+        let (mut v, mut ram) = setup();
+        ram[0x100..0x105].copy_from_slice(b"Hi\nT\0");
+        for (r, val) in [
+            (reg::BLT_X, 10u64),
+            (reg::BLT_Y, 20),
+            (reg::BLT_W, 2),
+            (reg::BLT_SRC, 0x100),
+            (reg::BLT_COLOR, 7),
+        ] {
+            v.write(r, 8, val, &mut ram);
+        }
+        assert!(v.write(reg::BLT_CMD, 8, blt::TEXT, &mut ram) > 0);
+        // "H" is 101/101/111/101/101: its top-left cell is set, the middle isn't.
+        assert_eq!(px(&ram, 10, 20), 7);
+        assert_eq!(px(&ram, 12, 20), 0);
+        // "i" is drawn as "I": 111 on top, starting 8 pixels along.
+        assert_eq!(px(&ram, 18, 20), 7);
+        // The newline: "T" starts 12 pixels lower, back at x = 10.
+        assert_eq!(px(&ram, 10, 32), 7);
+
+        // A clip rectangle stops a fill at its edge.
+        v.write(reg::CLIP_X1, 8, 50, &mut ram);
+        for (r, val) in [
+            (reg::BLT_X, 40u64),
+            (reg::BLT_Y, 100),
+            (reg::BLT_W, 20),
+            (reg::BLT_H, 1),
+            (reg::BLT_COLOR, 3),
+        ] {
+            v.write(r, 8, val, &mut ram);
+        }
+        assert_eq!(v.write(reg::BLT_CMD, 8, blt::FILL, &mut ram), 10);
+        assert_eq!(px(&ram, 49, 100), 3);
+        assert_eq!(px(&ram, 50, 100), 0);
     }
 
     #[test]

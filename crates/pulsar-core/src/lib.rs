@@ -20,6 +20,7 @@ pub mod bus;
 pub mod cache;
 pub mod cpu;
 pub mod disasm;
+pub mod disk;
 pub mod isa;
 pub mod machine;
 pub mod sound;
@@ -50,6 +51,9 @@ pub const CORE1_START: u64 = MMIO_BASE + 0x08;
 /// Timer interval in ticks (0 = off). Fires the TIMER interrupt.
 pub const TIMER_INTERVAL: u64 = MMIO_BASE + 0x10;
 
+/// Real-time clock: local time in seconds since 1970 (read only).
+pub const RTC_SECONDS: u64 = MMIO_BASE + 0x18;
+
 /// Video chip registers.
 pub const VIDEO_BASE: u64 = 0xF000_1000;
 
@@ -59,9 +63,39 @@ pub const SOUND_BASE: u64 = 0xF000_2000;
 /// Input: player 1's buttons at `INPUT_BASE`, player 2's at `INPUT_BASE + 8`.
 pub const INPUT_BASE: u64 = 0xF000_3000;
 
+/// Mouse x position in screen pixels (0–639).
+pub const MOUSE_X: u64 = INPUT_BASE + 0x10;
+/// Mouse y position in screen pixels (0–359).
+pub const MOUSE_Y: u64 = INPUT_BASE + 0x18;
+/// Mouse buttons: bit 0 left, bit 1 right.
+pub const MOUSE_BUTTONS: u64 = INPUT_BASE + 0x20;
+/// Reading takes the next typed key from the keyboard queue (0 if empty).
+pub const KEY_DATA: u64 = INPUT_BASE + 0x28;
+/// Number of keys waiting in the keyboard queue.
+pub const KEY_COUNT: u64 = INPUT_BASE + 0x30;
+
+/// Codes the keyboard queue uses for keys that don't type a character.
+/// Printable keys give their ASCII code.
+pub mod keycode {
+    pub const BACKSPACE: u8 = 8;
+    pub const TAB: u8 = 9;
+    pub const ENTER: u8 = 10;
+    pub const ESCAPE: u8 = 27;
+    pub const UP: u8 = 0x81;
+    pub const DOWN: u8 = 0x82;
+    pub const LEFT: u8 = 0x83;
+    pub const RIGHT: u8 = 0x84;
+    pub const DELETE: u8 = 0x85;
+    pub const HOME: u8 = 0x86;
+    pub const END: u8 = 0x87;
+}
+
 /// Thermal sensor: temperature in hundredths of a °C at `THERMAL_BASE`,
 /// throttling flag at `THERMAL_BASE + 8`.
 pub const THERMAL_BASE: u64 = 0xF000_4000;
+
+/// Disk controller registers.
+pub const DISK_BASE: u64 = 0xF000_5000;
 
 /// Gamepad button bits, as read from the input registers.
 pub mod button {

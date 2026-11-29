@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/pulsar-core", "crates/pulsar-asm", "crates/pulsar-debugger", "crates/maia"]
+members = ["crates/pulsar-core", "crates/pulsar-asm", "crates/pulsar-debugger", "crates/maia", "crates/pleione"]
 
 [workspace.package]
 version = "0.1.0"

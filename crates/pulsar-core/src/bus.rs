@@ -5,13 +5,19 @@
 //! that misses the caches, from either core or from the blitter, competes for
 //! the same bus, and every device register is reached through it.
 
+use std::collections::VecDeque;
+
 use crate::cache::RAM_CYCLES;
+use crate::disk::{self, Disk};
 use crate::sound::{self, Sound};
 use crate::video::{self, Video};
 use crate::{
-    CONSOLE_OUT, CORE1_START, INPUT_BASE, MMIO_BASE, NUM_CORES, SOUND_BASE, THERMAL_BASE,
-    TIMER_INTERVAL, VIDEO_BASE,
+    CONSOLE_OUT, CORE1_START, DISK_BASE, INPUT_BASE, KEY_COUNT, KEY_DATA, MMIO_BASE, MOUSE_BUTTONS,
+    MOUSE_X, MOUSE_Y, NUM_CORES, RTC_SECONDS, SOUND_BASE, THERMAL_BASE, TIMER_INTERVAL, VIDEO_BASE,
 };
+
+/// Most keys the keyboard queue holds; further keys are dropped.
+pub const KEY_QUEUE_MAX: usize = 64;
 
 /// Ticks the bus is occupied by one cache-line transfer to or from RAM.
 pub const BUS_CYCLES_PER_LINE: u64 = 4;
@@ -43,6 +49,20 @@ pub struct Bus {
     pub next_timer: u64,
     /// Buttons currently held by players 1 and 2.
     pub input: [u8; 2],
+    /// Mouse position in screen pixels.
+    pub mouse: (u64, u64),
+    /// Mouse buttons held: bit 0 left, bit 1 right.
+    pub mouse_buttons: u8,
+    /// Typed keys waiting to be read (see [`crate::keycode`]).
+    pub keys: VecDeque<u8>,
+    /// Local time (seconds since 1970) when the machine was switched on.
+    pub rtc_base: u64,
+    /// Set once software reads the mouse (the console then hides the host's pointer).
+    pub mouse_used: bool,
+    /// Set once software reads the keyboard queue (the console then stops
+    /// treating Esc as "quit").
+    pub keys_used: bool,
+    pub disk: Disk,
     /// Last temperature reading, in hundredths of a °C.
     pub temp_centi: u64,
     /// Whether the chip is currently throttling.
@@ -70,6 +90,13 @@ impl Bus {
             timer_interval: 0,
             next_timer: 0,
             input: [0; 2],
+            mouse: (320, 180),
+            mouse_buttons: 0,
+            keys: VecDeque::new(),
+            rtc_base: 0,
+            mouse_used: false,
+            keys_used: false,
+            disk: Disk::default(),
             temp_centi: 0,
             throttling: false,
             video: Video::new(),
@@ -101,6 +128,28 @@ impl Bus {
             })?;
         self.ram[start..end].copy_from_slice(bytes);
         Ok(())
+    }
+
+    /// Adds a typed key to the keyboard queue.
+    pub fn type_key(&mut self, code: u8) {
+        if self.keys.len() < KEY_QUEUE_MAX {
+            self.keys.push_back(code);
+        }
+    }
+
+    /// Types every character of `text` (newlines become ENTER).
+    pub fn type_text(&mut self, text: &str) {
+        for b in text.bytes() {
+            self.type_key(b);
+        }
+    }
+
+    /// Occupies the bus for a DMA transfer of `bytes` (blitter or disk).
+    fn dma(&mut self, bytes: u64) {
+        if bytes > 0 {
+            let start = self.busy_until.max(self.now);
+            self.busy_until = start + bytes.div_ceil(BLIT_BYTES_PER_CYCLE);
+        }
     }
 
     /// Raises interrupt bits on every core.
@@ -143,7 +192,25 @@ impl Bus {
         }
         match addr {
             TIMER_INTERVAL => Ok(self.timer_interval),
+            RTC_SECONDS => Ok(self.rtc_base + self.now / self.clock_hz.max(1)),
+            MOUSE_X | MOUSE_Y | MOUSE_BUTTONS => {
+                self.mouse_used = true;
+                Ok(match addr {
+                    MOUSE_X => self.mouse.0,
+                    MOUSE_Y => self.mouse.1,
+                    _ => self.mouse_buttons as u64,
+                })
+            }
+            KEY_DATA | KEY_COUNT => {
+                self.keys_used = true;
+                Ok(if addr == KEY_DATA {
+                    self.keys.pop_front().unwrap_or(0) as u64
+                } else {
+                    self.keys.len() as u64
+                })
+            }
             a if (MMIO_BASE..MMIO_BASE + 0x1000).contains(&a) => Ok(0),
+            a if disk::in_range(a) => Ok(self.disk.read(a - DISK_BASE)),
             a if video::in_range(a) => Ok(self.video.read(a - VIDEO_BASE, size)),
             a if sound::in_range(a) => Ok(self.sound.read(a - SOUND_BASE)),
             a if a == INPUT_BASE => Ok(self.input[0] as u64),
@@ -171,12 +238,13 @@ impl Bus {
             }
             a if (MMIO_BASE..MMIO_BASE + 0x1000).contains(&a) => {}
             a if video::in_range(a) => {
+                // The blitter's writes travel over the shared bus too.
                 let pixels = self.video.write(a - VIDEO_BASE, size, value, &mut self.ram);
-                if pixels > 0 {
-                    // The blitter's writes travel over the shared bus too.
-                    let start = self.busy_until.max(self.now);
-                    self.busy_until = start + pixels.div_ceil(BLIT_BYTES_PER_CYCLE);
-                }
+                self.dma(pixels);
+            }
+            a if disk::in_range(a) => {
+                let bytes = self.disk.write(a - DISK_BASE, value, &mut self.ram);
+                self.dma(bytes);
             }
             a if sound::in_range(a) => self.sound.write(a - SOUND_BASE, value),
             a if (INPUT_BASE..THERMAL_BASE + 0x1000).contains(&a) => {}
@@ -246,6 +314,24 @@ mod tests {
         assert_eq!(bus.read(VIDEO_BASE + video::reg::WIDTH, 8).unwrap(), 640);
         bus.write(SOUND_BASE + sound::reg::VOLUME, 8, 80).unwrap();
         assert_eq!(bus.read(SOUND_BASE + sound::reg::VOLUME, 8).unwrap(), 80);
+    }
+
+    #[test]
+    fn mouse_keyboard_clock_and_disk() {
+        let mut bus = Bus::new(4096);
+        bus.mouse = (100, 50);
+        bus.mouse_buttons = 1;
+        assert_eq!(bus.read(MOUSE_X, 8).unwrap(), 100);
+        assert_eq!(bus.read(MOUSE_BUTTONS, 8).unwrap(), 1);
+        bus.type_text("hi");
+        assert_eq!(bus.read(KEY_COUNT, 8).unwrap(), 2);
+        assert_eq!(bus.read(KEY_DATA, 8).unwrap(), b'h' as u64);
+        assert_eq!(bus.read(KEY_DATA, 8).unwrap(), b'i' as u64);
+        assert_eq!(bus.read(KEY_DATA, 8).unwrap(), 0);
+        bus.rtc_base = 1000;
+        bus.now = 250_000_000; // 2.5 s at 100 MHz
+        assert_eq!(bus.read(RTC_SECONDS, 8).unwrap(), 1002);
+        assert_eq!(bus.read(DISK_BASE + disk::reg::SIZE, 8).unwrap(), 8192);
     }
 
     #[test]
