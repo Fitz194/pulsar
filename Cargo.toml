@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/pulsar-core", "crates/pulsar-asm", "crates/pulsar-debugger"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Fitz194"]
+repository = "https://github.com/Fitz194/pulsar"
+
+[profile.release]
+debug = 1
+lto = "thin"
+codegen-units = 1

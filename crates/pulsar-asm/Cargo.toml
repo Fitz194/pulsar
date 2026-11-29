@@ -1,0 +1,10 @@
+[package]
+name = "pulsar-asm"
+description = "Assembler for the Pulsar D instruction set"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+pulsar-core = { path = "../pulsar-core" }

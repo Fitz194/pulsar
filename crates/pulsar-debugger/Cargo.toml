@@ -1,0 +1,11 @@
+[package]
+name = "pulsar-debugger"
+description = "Run and step through Pulsar D programs"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+pulsar-core = { path = "../pulsar-core" }
+pulsar-asm = { path = "../pulsar-asm" }

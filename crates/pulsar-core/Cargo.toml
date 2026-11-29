@@ -1,0 +1,9 @@
+[package]
+name = "pulsar-core"
+description = "The Pulsar D CPU: instruction set, cores, bus and dual-core machine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
