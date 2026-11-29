@@ -1,0 +1,129 @@
+// Monitor: what the Pulsar D is doing — each core's load, the temperature,
+// and the chip's identity from `cpuid`.
+//
+// Load is measured from idle time: both cores sleep with `wfi` when they've
+// nothing to do, and add up the cycles they spent asleep.
+
+const MON_SAMPLES = 60;
+const MON_PERIOD = 30;          // frames between samples (two a second)
+
+var mon_load0: [60]int;         // percent, oldest first
+var mon_load1: [60]int;
+var mon_temp: [60]int;          // hundredths of a degree
+var mon_last_cycles: int;
+var mon_last_idle0: int;
+var mon_last_idle1: int;
+var mon_samples: int;
+
+// Core 1's idle time, written by core 1 (see Life).
+var idle1: int;
+
+// Runs all the time (not only while the window is open) so the graphs have
+// history when you open it.
+fn mon_sample() {
+    var now: int = rdcyc();
+    var total: int = now - mon_last_cycles;
+    if (mon_last_cycles != 0 && total > 0) {
+        var l0: int = 100 - (idle0 - mon_last_idle0) * 100 / total;
+        var l1: int = 100 - (idle1 - mon_last_idle1) * 100 / total;
+        for (var i: int = 0; i < MON_SAMPLES - 1; i += 1) {
+            mon_load0[i] = mon_load0[i + 1];
+            mon_load1[i] = mon_load1[i + 1];
+            mon_temp[i] = mon_temp[i + 1];
+        }
+        mon_load0[MON_SAMPLES - 1] = clamp(l0, 0, 100);
+        mon_load1[MON_SAMPLES - 1] = clamp(l1, 0, 100);
+        mon_temp[MON_SAMPLES - 1] = cpu_temp();
+        mon_samples += 1;
+    }
+    mon_last_cycles = now;
+    mon_last_idle0 = idle0;
+    mon_last_idle1 = idle1;
+}
+
+fn monitor_tick() -> int {
+    return frame_count % MON_PERIOD == 0;
+}
+
+// A bar graph of 60 samples, 2 pixels per sample, scaled so `full` fills it.
+fn mon_graph(x: int, y: int, h: int, data: *int, full: int, colour: int) {
+    fill(x, y, MON_SAMPLES * 2 + 2, h + 2, C_LINE);
+    fill(x + 1, y + 1, MON_SAMPLES * 2, h, C_GRAPH_BG);
+    for (var g: int = 1; g < 4; g += 1) {
+        fill(x + 1, y + 1 + h * g / 4, MON_SAMPLES * 2, 1, C_LINE);
+    }
+    for (var i: int = 0; i < MON_SAMPLES; i += 1) {
+        var v: int = clamp(data[i] * h / full, 0, h);
+        if (v > 0) {
+            fill(x + 1 + i * 2, y + 1 + h - v, 2, v, colour);
+        }
+    }
+}
+
+fn mon_row(x: int, y: int, label: *byte, value: int, unit: *byte, colour: int) {
+    fill(x, y, 5, 5, colour);
+    text(x + 9, y, label, C_INK);
+    sb_clear();
+    sb_int(value);
+    sb_str(unit);
+    text(x + 48, y, sb_get(), C_INK);
+}
+
+fn monitor_draw(x: int, y: int, w: int, h: int) {
+    // Identity, from cpuid.
+    var id: int = cpuid(0);
+    sb_clear();
+    for (var i: int = 0; i < 8; i += 1) {
+        sb_char((id >> (i * 8)) & 255);
+    }
+    text_scaled(x + 6, y + 5, sb_get(), C_TITLE, 2);
+    sb_clear();
+    sb_str("MODEL ");
+    sb_hex(cpuid(1), 4);
+    sb_str("   ");
+    sb_int(cpuid(3));
+    sb_str(" CORES   ");
+    sb_int(cpuid(4) / 1000000);
+    sb_str(" MHZ");
+    text(x + 6, y + 19, sb_get(), C_DIM);
+
+    var last: int = MON_SAMPLES - 1;
+    var gx: int = x + 120;
+    // Core loads.
+    mon_row(x + 6, y + 34, "CORE 0", mon_load0[last], "%", C_CORE0);
+    text(x + 15, y + 42, "DESKTOP", C_DIM);
+    mon_graph(gx, y + 30, 22, &mon_load0[0], 100, C_CORE0);
+    mon_row(x + 6, y + 64, "CORE 1", mon_load1[last], "%", C_CORE1);
+    text(x + 15, y + 72, "LIFE", C_DIM);
+    mon_graph(gx, y + 60, 22, &mon_load1[0], 100, C_CORE1);
+    // Temperature, with the throttle point at 95 C.
+    var t: int = cpu_temp();
+    var tc: int = C_GOOD;
+    if (t >= 8000) {
+        tc = C_WARN;
+    }
+    if (cpu_throttling()) {
+        tc = C_HOT;
+    }
+    mon_row(x + 6, y + 94, "TEMP", t / 100, " C", tc);
+    if (cpu_throttling()) {
+        text(x + 15, y + 102, "THROTTLING", C_HOT);
+    } else {
+        text(x + 15, y + 102, "LIMIT 95 C", C_DIM);
+    }
+    mon_graph(gx, y + 90, 22, &mon_temp[0], 10000, tc);
+
+    // Uptime and disk.
+    var s: int = frame_count / 60;
+    sb_clear();
+    sb_str("UP ");
+    sb_int(s / 60);
+    sb_str("M ");
+    sb_int2(s % 60);
+    sb_str("S    DISK ");
+    sb_int(fs_count());
+    sb_str(" FILES    ");
+    sb_int(nwin);
+    sb_str(" WINDOWS");
+    text(x + 6, y + h - 10, sb_get(), C_DIM);
+}

@@ -1,0 +1,494 @@
+// The window manager: windows, the desktop, the menu bar and the mouse.
+//
+// Windows are kept in back-to-front order in `wins`; the last one is on top
+// and gets the keyboard. Each app can have one window. When anything
+// changes, `dirty` is set and the whole screen is redrawn from the back,
+// with the blitter's clip rectangle keeping each app inside its window.
+
+const MENU_H = 12;
+const TITLE_H = 12;
+const MAX_WIN = 8;
+
+const APP_NOTES = 0;
+const APP_PAINT = 1;
+const APP_TERMINAL = 2;
+const APP_FILES = 3;
+const APP_MONITOR = 4;
+const APP_LIFE = 5;
+const APP_ABOUT = 6;
+const APP_COUNT = 7;
+
+// Mouse events sent to apps.
+const M_DOWN = 1;
+const M_DRAG = 2;
+const M_UP = 3;
+
+struct App {
+    name: *byte;
+    x: int;                       // where the window first opens
+    y: int;
+    w: int;                       // window size
+    h: int;
+    open: fn();                   // the window opened
+    close: fn();                  // the window is closing
+    draw: fn(int, int, int, int); // draw into the content area (x, y, w, h)
+    key: fn(int);                 // a key was typed
+    mouse: fn(int, int, int);     // x, y within the content area, and the event
+    tick: fn() -> int;            // every frame; return 1 to ask for a redraw
+}
+
+struct Win {
+    app: int;
+    x: int;
+    y: int;
+    w: int;
+    h: int;
+}
+
+var apps: [8]App;
+var wins: [8]Win;
+var nwin: int;
+var dirty: int = 1;
+var frame_count: int;
+
+// The mouse.
+var mouse_x: int;
+var mouse_y: int;
+var mouse_b: int;
+var mouse_prev: int;
+var drag_win: int = -1;          // window being dragged by its title bar
+var drag_dx: int;
+var drag_dy: int;
+var mouse_win: int = -1;         // window that got the button press
+
+// Desktop icons.
+var sel_icon: int = -1;
+var click_frame: int = -1000;
+
+// Core 0's idle time (cycles spent asleep), read by the Monitor.
+var idle0: int;
+var last_second: int = -1;
+
+// The pointer sprite.
+var sprites: [2]int;
+
+fn def_app(i: int, name: *byte, x: int, y: int, w: int, h: int, open: fn(), close: fn(), draw: fn(int, int, int, int),
+           key: fn(int), mouse: fn(int, int, int), tick: fn() -> int) {
+    var a: *App = &apps[i];
+    a.name = name;
+    a.x = x;
+    a.y = y;
+    a.w = w;
+    a.h = h;
+    a.open = open;
+    a.close = close;
+    a.draw = draw;
+    a.key = key;
+    a.mouse = mouse;
+    a.tick = tick;
+}
+
+// ---- windows ----------------------------------------------------------------
+
+fn win_of_app(app: int) -> int {
+    for (var i: int = 0; i < nwin; i += 1) {
+        if (wins[i].app == app) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn top_app() -> int {
+    if (nwin == 0) {
+        return -1;
+    }
+    return wins[nwin - 1].app;
+}
+
+fn win_copy(d: *Win, s: *Win) {
+    d.app = s.app;
+    d.x = s.x;
+    d.y = s.y;
+    d.w = s.w;
+    d.h = s.h;
+}
+
+// Moves window i to the top and returns its new index.
+fn raise(i: int) -> int {
+    if (i == nwin - 1) {
+        return i;
+    }
+    var keep: Win;
+    win_copy(&keep, &wins[i]);
+    for (var k: int = i; k < nwin - 1; k += 1) {
+        win_copy(&wins[k], &wins[k + 1]);
+    }
+    win_copy(&wins[nwin - 1], &keep);
+    dirty = 1;
+    return nwin - 1;
+}
+
+// Opens an app's window, or brings it to the front if it's already open.
+fn open_app(app: int) {
+    var i: int = win_of_app(app);
+    if (i >= 0) {
+        raise(i);
+        return;
+    }
+    if (nwin == MAX_WIN) {
+        return;
+    }
+    var a: *App = &apps[app];
+    var w: *Win = &wins[nwin];
+    w.app = app;
+    w.w = a.w;
+    w.h = a.h;
+    w.x = a.x;
+    w.y = a.y;
+    w.x = clamp(w.x, 0, SCREEN_W - w.w);
+    w.y = clamp(w.y, MENU_H, SCREEN_H - w.h);
+    nwin += 1;
+    dirty = 1;
+    tone(2, 660, 50, WAVE_TRIANGLE, 40);
+    if (a.open != null) {
+        a.open();
+    }
+}
+
+fn close_win(i: int) {
+    var a: *App = &apps[wins[i].app];
+    if (a.close != null) {
+        a.close();
+    }
+    for (var k: int = i; k < nwin - 1; k += 1) {
+        win_copy(&wins[k], &wins[k + 1]);
+    }
+    nwin -= 1;
+    dirty = 1;
+    tone(2, 440, 50, WAVE_TRIANGLE, 40);
+}
+
+fn close_app(app: int) {
+    var i: int = win_of_app(app);
+    if (i >= 0) {
+        close_win(i);
+    }
+}
+
+// The topmost window under a point, or -1.
+fn win_at(x: int, y: int) -> int {
+    for (var i: int = nwin - 1; i >= 0; i -= 1) {
+        var w: *Win = &wins[i];
+        if (inside(x, y, w.x, w.y, w.w, w.h)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// ---- drawing ----------------------------------------------------------------
+
+fn draw_window(i: int) {
+    var w: *Win = &wins[i];
+    var a: *App = &apps[w.app];
+    var top: int = i == nwin - 1;
+    var x: int = w.x;
+    var y: int = w.y;
+
+    fill(x + 3, y + 3, w.w, w.h, C_SHADOW);
+    fill(x, y, w.w, w.h, C_LINE);
+    // Title bar: violet with stripes when on top, grey otherwise.
+    var bar: int = C_TITLE_OFF;
+    if (top) {
+        bar = C_TITLE;
+    }
+    fill(x + 1, y + 1, w.w - 2, TITLE_H - 1, bar);
+    if (top) {
+        for (var s: int = 0; s < 4; s += 1) {
+            fill(x + 14, y + 3 + s * 2, w.w - 28, 1, C_STRIPE);
+        }
+    }
+    var tw: int = text_width(a.name);
+    var tx: int = x + (w.w - tw) / 2;
+    fill(tx - 4, y + 1, tw + 8, TITLE_H - 1, bar);
+    if (top) {
+        text(tx, y + 4, a.name, C_WHITE);
+    } else {
+        text(tx, y + 4, a.name, C_INK);
+    }
+    // The close box.
+    fill(x + 4, y + 3, 7, 7, C_LINE);
+    if (top) {
+        fill(x + 5, y + 4, 5, 5, C_PAPER);
+    } else {
+        fill(x + 5, y + 4, 5, 5, C_TITLE_OFF);
+    }
+    // The content.
+    var cx: int = x + 1;
+    var cy: int = y + TITLE_H;
+    var cw: int = w.w - 2;
+    var ch: int = w.h - TITLE_H - 1;
+    fill(cx, cy, cw, ch, C_PAPER);
+    clip(max(cx, 0), max(cy, 0), cx + cw, cy + ch);
+    a.draw(cx, cy, cw, ch);
+    noclip();
+}
+
+// The desktop: a night sky with the Pleiades.
+var sky_stars: [40]int;
+
+fn init_sky() {
+    for (var i: int = 0; i < 40; i += 1) {
+        var x: int = 80 + rand() % 560;
+        var y: int = MENU_H + 2 + rand() % (SCREEN_H - MENU_H - 4);
+        sky_stars[i] = x << 16 | y;
+    }
+}
+
+fn draw_desktop() {
+    var band: int = (SCREEN_H - MENU_H + 15) / 16;
+    for (var i: int = 0; i < 16; i += 1) {
+        fill(0, MENU_H + i * band, SCREEN_W, band, C_SKY + i);
+    }
+    for (var k: int = 0; k < 40; k += 1) {
+        var c: int = C_STAR_DIM;
+        if (k % 5 == 0) {
+            c = C_STAR_BLUE;
+        }
+        fill(sky_stars[k] >> 16, sky_stars[k] & 0xFFFF, 1, 1, c);
+    }
+    // The Pleiades, low on the right: Alcyone, Atlas, Electra, Maia,
+    // Merope, Taygeta and Pleione.
+    big_star(560, 262, C_STAR);
+    star(596, 270, C_STAR);
+    star(522, 252, C_STAR_BLUE);
+    big_star(538, 230, C_STAR_BLUE);
+    star(548, 290, C_STAR);
+    star(512, 222, C_STAR_BLUE);
+    star(600, 254, C_STAR_BLUE);
+    text(530, 238, "MAIA", C_STAR_DIM);
+
+    // Icons down the left.
+    for (var i: int = 0; i < APP_COUNT; i += 1) {
+        var ix: int = 18;
+        var iy: int = MENU_H + 10 + i * 48;
+        if (i == sel_icon) {
+            fill(ix - 2, iy - 2, ICON_SIZE + 4, ICON_SIZE + 4, C_SELECT);
+        }
+        draw_icon(i, ix, iy);
+        var name: *byte = apps[i].name;
+        var tw: int = text_width(name);
+        var lx: int = ix + (ICON_SIZE - tw) / 2;
+        if (i == sel_icon) {
+            fill(lx - 2, iy + ICON_SIZE + 2, tw + 4, 9, C_ACCENT);
+            text(lx, iy + ICON_SIZE + 4, name, C_INK);
+        } else {
+            fill(lx - 2, iy + ICON_SIZE + 2, tw + 4, 9, C_SKY + 1);
+            text(lx, iy + ICON_SIZE + 4, name, C_WHITE);
+        }
+    }
+}
+
+fn icon_at(x: int, y: int) -> int {
+    for (var i: int = 0; i < APP_COUNT; i += 1) {
+        if (inside(x, y, 10, MENU_H + 8 + i * 48, 48, 46)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn draw_menu_bar() {
+    fill(0, 0, SCREEN_W, MENU_H, C_MENU);
+    fill(0, MENU_H - 1, SCREEN_W, 1, C_LINE);
+    star(8, 5, C_TITLE);
+    text(14, 3, "MAIAOS", C_INK);
+    var t: int = top_app();
+    if (t >= 0) {
+        text(52, 3, apps[t].name, C_INK);
+    }
+    // The CPU temperature and the clock on the right.
+    var now: int = rtc();
+    sb_clear();
+    sb_date(now);
+    sb_str("  ");
+    sb_time(now);
+    var w: int = text_width(sb_get());
+    text(SCREEN_W - 8 - w, 3, sb_get(), C_INK);
+    var temp: int = cpu_temp();
+    sb_clear();
+    sb_int(temp / 100);
+    sb_str("C");
+    var c: int = C_GOOD;
+    if (temp >= 8000) {
+        c = C_WARN;
+    }
+    if (cpu_throttling()) {
+        c = C_HOT;
+    }
+    var tw: int = text_width(sb_get());
+    var tx: int = SCREEN_W - 20 - w - tw;
+    fill(tx - 9, 4, 5, 3, c);
+    text(tx, 3, sb_get(), C_DIM);
+}
+
+fn redraw() {
+    draw_desktop();
+    for (var i: int = 0; i < nwin; i += 1) {
+        draw_window(i);
+    }
+    draw_menu_bar();
+}
+
+// ---- input --------------------------------------------------------------------
+
+fn send_mouse(i: int, event: int) {
+    var w: *Win = &wins[i];
+    var a: *App = &apps[w.app];
+    if (a.mouse != null) {
+        a.mouse(mouse_x - (w.x + 1), mouse_y - (w.y + TITLE_H), event);
+        dirty = 1;
+    }
+}
+
+fn mouse_pressed() {
+    var i: int = win_at(mouse_x, mouse_y);
+    if (i >= 0) {
+        i = raise(i);
+        var w: *Win = &wins[i];
+        if (mouse_y < w.y + TITLE_H) {
+            if (mouse_x < w.x + 13) {
+                close_win(i);
+                return;
+            }
+            drag_win = i;
+            drag_dx = mouse_x - w.x;
+            drag_dy = mouse_y - w.y;
+            return;
+        }
+        mouse_win = i;
+        send_mouse(i, M_DOWN);
+        return;
+    }
+    if (mouse_y < MENU_H) {
+        if (mouse_x < 44) {
+            open_app(APP_ABOUT);
+        }
+        return;
+    }
+    var ic: int = icon_at(mouse_x, mouse_y);
+    if (ic >= 0) {
+        // A second click on the same icon soon after opens it.
+        if (ic == sel_icon && frame_count - click_frame < 30) {
+            open_app(ic);
+        } else {
+            click_sound();
+        }
+        sel_icon = ic;
+        click_frame = frame_count;
+        dirty = 1;
+    } else if (sel_icon >= 0) {
+        sel_icon = -1;
+        dirty = 1;
+    }
+}
+
+fn mouse_held() {
+    if (drag_win >= 0) {
+        var w: *Win = &wins[drag_win];
+        var nx: int = clamp(mouse_x - drag_dx, 40 - w.w, SCREEN_W - 40);
+        var ny: int = clamp(mouse_y - drag_dy, MENU_H, SCREEN_H - TITLE_H);
+        if (nx != w.x || ny != w.y) {
+            w.x = nx;
+            w.y = ny;
+            dirty = 1;
+        }
+    } else if (mouse_win >= 0) {
+        send_mouse(mouse_win, M_DRAG);
+    }
+}
+
+fn mouse_released() {
+    if (mouse_win >= 0) {
+        send_mouse(mouse_win, M_UP);
+    }
+    drag_win = -1;
+    mouse_win = -1;
+}
+
+fn read_input() {
+    var inp: *int = INPUT as *int;
+    mouse_x = clamp(inp[2], 0, SCREEN_W - 1);
+    mouse_y = clamp(inp[3], 0, SCREEN_H - 1);
+    mouse_b = inp[4] & 1;
+    if (mouse_b && !mouse_prev) {
+        mouse_pressed();
+    } else if (mouse_b) {
+        mouse_held();
+    } else if (mouse_prev) {
+        mouse_released();
+    }
+    mouse_prev = mouse_b;
+
+    // Typed keys go to the window on top.
+    while (inp[6] > 0) {
+        var k: int = inp[5];
+        var t: int = top_app();
+        if (t >= 0 && apps[t].key != null) {
+            apps[t].key(k);
+            dirty = 1;
+        }
+    }
+}
+
+// Moves the pointer sprite to the mouse.
+fn update_pointer() {
+    // x, y (16-bit each), tile 0, visible, palette offset C_ICONS.
+    sprites[0] = (mouse_x & 0xFFFF) | (mouse_y & 0xFFFF) << 16 | 1 << 48 | C_ICONS << 56;
+}
+
+fn init_pointer() {
+    var v: *int = VIDEO as *int;
+    v[V_SPR_SHEET] = &art_cursor[0] as int;
+    v[V_SPR_TABLE] = &sprites[0] as int;
+    update_pointer();
+    v[V_SPR_COUNT] = 1;
+}
+
+// Sleeps until the next frame begins.
+fn wait_frame() {
+    var t: int = rdcyc();
+    csr_write(CSR_IMASK, IRQ_VBLANK);
+    wfi();
+    csr_write(CSR_IPEND, IRQ_VBLANK);
+    idle0 += rdcyc() - t;
+    frame_count += 1;
+}
+
+fn run_desktop() {
+    while (true) {
+        wait_frame();
+        read_input();
+        update_pointer();
+        if (frame_count % MON_PERIOD == 0) {
+            mon_sample();
+        }
+        for (var i: int = 0; i < nwin; i += 1) {
+            var a: *App = &apps[wins[i].app];
+            if (a.tick != null && a.tick()) {
+                dirty = 1;
+            }
+        }
+        // The menu bar clock changes once a second.
+        var now: int = rtc();
+        if (now != last_second) {
+            last_second = now;
+            dirty = 1;
+        }
+        if (dirty) {
+            dirty = 0;
+            redraw();
+        }
+    }
+}

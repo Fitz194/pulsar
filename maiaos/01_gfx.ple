@@ -1,0 +1,222 @@
+// Drawing with the video chip's blitter: rectangles, text, copies and
+// clipping, plus the MaiaOS colour theme.
+
+// Video registers, as indexes into an array of 8-byte registers.
+const V_FB_BASE = 0;
+const V_BLT_X = 8;
+const V_BLT_Y = 9;
+const V_BLT_W = 10;
+const V_BLT_H = 11;
+const V_BLT_COLOR = 12;
+const V_BLT_SRC = 13;
+const V_BLT_STRIDE = 14;
+const V_BLT_CMD = 15;
+const V_SPR_TABLE = 16;
+const V_SPR_COUNT = 17;
+const V_SPR_SHEET = 18;
+const V_CLIP_X0 = 20;
+const V_CLIP_Y0 = 21;
+const V_CLIP_X1 = 22;
+const V_CLIP_Y1 = 23;
+const V_PALETTE = 0x400;
+
+const BLT_FILL = 1;
+const BLT_COPY = 2;
+const BLT_OPAQUE = 3;
+const BLT_TEXT = 4;
+
+// Palette indexes 0-15 stay as the VGA colours. MaiaOS's own colours start at 16.
+const C_PAPER = 16;
+const C_INK = 17;
+const C_LINE = 18;
+const C_TITLE = 19;
+const C_TITLE_OFF = 20;
+const C_STRIPE = 21;
+const C_MENU = 22;
+const C_SHADOW = 23;
+const C_ACCENT = 24;
+const C_BUTTON = 25;
+const C_FIELD = 26;
+const C_DIM = 27;
+const C_GOOD = 28;
+const C_WARN = 29;
+const C_HOT = 30;
+const C_TERM_BG = 31;
+const C_TERM_FG = 32;
+const C_SELECT = 33;
+const C_SKY = 34;          // 16 shades, 34-49: the night-sky wallpaper
+const C_STAR = 50;
+const C_STAR_DIM = 51;
+const C_STAR_BLUE = 52;
+const C_CORE0 = 53;
+const C_CORE1 = 54;
+const C_LIFE = 55;
+const C_LIFE_BG = 56;
+const C_LIFE_GAP = 57;
+const C_GRAPH_BG = 58;
+const C_WHITE = 59;
+const C_ICONS = 64;        // 64-79: the 15 colours pixel art uses (1-f)
+
+const FONT_W = 4;          // character advance at scale 1
+const FONT_H = 5;
+
+fn set_colour(i: int, rgb: int) {
+    var p: *byte = (VIDEO + V_PALETTE + i * 4) as *byte;
+    p[0] = rgb;
+    p[1] = rgb >> 8;
+    p[2] = rgb >> 16;
+    p[3] = 0;
+}
+
+fn init_palette() {
+    set_colour(C_PAPER, 0xF4F1EA);
+    set_colour(C_INK, 0x1E1B2E);
+    set_colour(C_LINE, 0x2E2A44);
+    set_colour(C_TITLE, 0x5B4B8A);
+    set_colour(C_TITLE_OFF, 0xA9A4B8);
+    set_colour(C_STRIPE, 0x7B6AB0);
+    set_colour(C_MENU, 0xF4F1EA);
+    set_colour(C_SHADOW, 0x0A0918);
+    set_colour(C_ACCENT, 0xE58FB0);
+    set_colour(C_BUTTON, 0xDDD7EA);
+    set_colour(C_FIELD, 0xFFFFFF);
+    set_colour(C_DIM, 0x7A7590);
+    set_colour(C_GOOD, 0x4FB286);
+    set_colour(C_WARN, 0xE8A33D);
+    set_colour(C_HOT, 0xD9534F);
+    set_colour(C_TERM_BG, 0x141225);
+    set_colour(C_TERM_FG, 0x9BF0C0);
+    set_colour(C_SELECT, 0xC9BDF0);
+    // Night sky: deep navy at the top fading to violet at the horizon.
+    for (var i: int = 0; i < 16; i += 1) {
+        var r: int = 0x0B + i * (0x3E - 0x0B) / 15;
+        var g: int = 0x0F + i * (0x2C - 0x0F) / 15;
+        var b: int = 0x2E + i * (0x72 - 0x2E) / 15;
+        set_colour(C_SKY + i, r << 16 | g << 8 | b);
+    }
+    set_colour(C_STAR, 0xFFFFFF);
+    set_colour(C_STAR_DIM, 0x8C93C8);
+    set_colour(C_STAR_BLUE, 0xBFD6FF);
+    set_colour(C_CORE0, 0x7FB3FF);
+    set_colour(C_CORE1, 0xE58FB0);
+    set_colour(C_LIFE, 0xF5D06F);
+    set_colour(C_LIFE_BG, 0x1A1830);
+    set_colour(C_LIFE_GAP, 0x221F3C);
+    set_colour(C_GRAPH_BG, 0x1E1B33);
+    set_colour(C_WHITE, 0xFFFFFF);
+    // The pixel-art colours, 1-f.
+    var art: [16]int;
+    art[1] = 0x1E1B2E;  art[2] = 0x55506A;  art[3] = 0x9A95A8;  art[4] = 0xD8D4E2;
+    art[5] = 0xFFFFFF;  art[6] = 0x7A5CC8;  art[7] = 0xB9A6F0;  art[8] = 0xE58FB0;
+    art[9] = 0xF5D06F;  art[10] = 0xE8853D; art[11] = 0xD9534F; art[12] = 0x4FB286;
+    art[13] = 0x9BE0B4; art[14] = 0x4C7FE0; art[15] = 0x9CC4FF;
+    for (var k: int = 1; k < 16; k += 1) {
+        set_colour(C_ICONS + k, art[k]);
+    }
+}
+
+// ---- blitter commands -------------------------------------------------------
+
+fn fill(x: int, y: int, w: int, h: int, c: int) {
+    var v: *int = VIDEO as *int;
+    v[V_BLT_X] = x;
+    v[V_BLT_Y] = y;
+    v[V_BLT_W] = w;
+    v[V_BLT_H] = h;
+    v[V_BLT_COLOR] = c;
+    v[V_BLT_CMD] = BLT_FILL;
+}
+
+// Text in the 3x5 font, `scale` pixels per font dot.
+fn text_scaled(x: int, y: int, s: *byte, c: int, scale: int) {
+    var v: *int = VIDEO as *int;
+    v[V_BLT_X] = x;
+    v[V_BLT_Y] = y;
+    v[V_BLT_W] = scale;
+    v[V_BLT_COLOR] = c;
+    v[V_BLT_SRC] = s as int;
+    v[V_BLT_CMD] = BLT_TEXT;
+}
+
+fn text(x: int, y: int, s: *byte, c: int) {
+    text_scaled(x, y, s, c, 1);
+}
+
+fn text_width(s: *byte) -> int {
+    var n: int = strlen(s);
+    if (n == 0) {
+        return 0;
+    }
+    return n * FONT_W - 1;
+}
+
+fn text_centred(x: int, y: int, w: int, s: *byte, c: int) {
+    text(x + (w - text_width(s)) / 2, y, s, c);
+}
+
+// Copies a w x h block of pixels from RAM. Pixel 0 is see-through unless opaque.
+fn copy(x: int, y: int, w: int, h: int, src: *byte, stride: int, opaque: int) {
+    var v: *int = VIDEO as *int;
+    v[V_BLT_X] = x;
+    v[V_BLT_Y] = y;
+    v[V_BLT_W] = w;
+    v[V_BLT_H] = h;
+    v[V_BLT_SRC] = src as int;
+    v[V_BLT_STRIDE] = stride;
+    if (opaque) {
+        v[V_BLT_CMD] = BLT_OPAQUE;
+    } else {
+        v[V_BLT_CMD] = BLT_COPY;
+    }
+}
+
+// Limits drawing to x0 <= x < x1, y0 <= y < y1.
+fn clip(x0: int, y0: int, x1: int, y1: int) {
+    var v: *int = VIDEO as *int;
+    v[V_CLIP_X0] = x0;
+    v[V_CLIP_Y0] = y0;
+    v[V_CLIP_X1] = x1;
+    v[V_CLIP_Y1] = y1;
+}
+
+fn noclip() {
+    clip(0, 0, SCREEN_W, SCREEN_H);
+}
+
+// ---- shapes built from fills ------------------------------------------------
+
+fn outline(x: int, y: int, w: int, h: int, c: int) {
+    fill(x, y, w, 1, c);
+    fill(x, y + h - 1, w, 1, c);
+    fill(x, y, 1, h, c);
+    fill(x + w - 1, y, 1, h, c);
+}
+
+// A push button with a centred label. `lit` draws it highlighted.
+fn button(x: int, y: int, w: int, label: *byte, lit: int) {
+    fill(x, y, w, 11, C_LINE);
+    if (lit) {
+        fill(x + 1, y + 1, w - 2, 9, C_TITLE);
+        text_centred(x, y + 3, w, label, C_WHITE);
+    } else {
+        fill(x + 1, y + 1, w - 2, 9, C_BUTTON);
+        fill(x + 1, y + 9, w - 2, 1, C_TITLE_OFF);
+        text_centred(x, y + 3, w, label, C_INK);
+    }
+}
+
+fn inside(px: int, py: int, x: int, y: int, w: int, h: int) -> int {
+    return px >= x && px < x + w && py >= y && py < y + h;
+}
+
+// A small four-pointed star (the MaiaOS mark).
+fn star(x: int, y: int, c: int) {
+    fill(x - 1, y, 3, 1, c);
+    fill(x, y - 1, 1, 3, c);
+}
+
+fn big_star(x: int, y: int, c: int) {
+    fill(x - 3, y, 7, 1, c);
+    fill(x, y - 3, 1, 7, c);
+    fill(x - 1, y - 1, 3, 3, c);
+}

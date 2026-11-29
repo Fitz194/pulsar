@@ -41,9 +41,17 @@ jobs:
           cargo run --release -q -p maia -- examples/shooter.s --headless --frames 900 \
             --input "130:1,140-900:space,300-420:a,480-600:d" \
             --screenshot shooter.png --screenshots 40,400
+      - name: Use MaiaOS headless
+        run: |
+          cargo run --release -q -p maia -- maiaos --headless --frames 1200 --disk ci-disk.img \
+            --input "60:click:34,278,66:click:34,278,80:click:34,134,86:click:34,134,100:type:cpu,105:key:enter,110:type:ls,115:key:enter,140:click:34,230,146:click:34,230" \
+            --screenshot maiaos.png --screenshots 40,300
+      - name: Compile MaiaOS with plc
+        run: cargo run --release -q -p pleione -- maiaos -o maiaos.s && wc -l maiaos.s
       - uses: actions/upload-artifact@v4
         with:
           name: screenshots
           path: |
             pong*.png
             shooter*.png
+            maiaos*.png

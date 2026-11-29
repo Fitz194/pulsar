@@ -1,4 +1,4 @@
-# Pulsar D and the Maia games system: architecture specification
+# Pulsar D and the Maia system: architecture specification
 
 > A 1:32 scale model of a dual-core 2005 desktop processor, built in software,
 > and the games console built around it.
@@ -242,6 +242,7 @@ Devices raise interrupts by setting bits in every core's `ipend`:
 | `0xF000_2000` – `0xF000_2FFF` | Sound chip (§11) |
 | `0xF000_3000` – `0xF000_3FFF` | Input (§12) |
 | `0xF000_4000` – `0xF000_4FFF` | Thermal sensor (§13) |
+| `0xF000_5000` – `0xF000_5FFF` | Disk (§14) |
 
 Programs are loaded at **`0x0000_1000`**, which is also core 0's reset address.
 Device registers are 64-bit and are never cached.
@@ -253,6 +254,7 @@ Device registers are 64-bit and are never cached.
 | `0xF000_0000` | `CONSOLE_OUT` | write | The low byte is printed to the host's console |
 | `0xF000_0008` | `CORE1_START` | write | Wakes core 1 with `pc` set to the value written |
 | `0xF000_0010` | `TIMER_INTERVAL` | read/write | Fire TIMER every N ticks (0 = off). Writing restarts the count |
+| `0xF000_0018` | `RTC_SECONDS` | read | Real-time clock: local time in seconds since 1 January 1970. It counts chip time, starting from the host's clock at power-on |
 
 ## 7. CPUID
 
@@ -331,15 +333,26 @@ can change until the next VBLANK or timer event, so the emulator skips straight 
 | `0x060` | `BLT_COLOR` | w | Fill colour (palette index) |
 | `0x068` | `BLT_SRC` | w | Source pixels in RAM, for copies |
 | `0x070` | `BLT_STRIDE` | w | Bytes per source row, for copies |
-| `0x078` | `BLT_CMD` | w | Run a command: 1 fill, 2 copy (colour 0 transparent), 3 copy opaque |
+| `0x078` | `BLT_CMD` | w | Run a command: 1 fill, 2 copy (colour 0 transparent), 3 copy opaque, 4 text |
 | `0x080` | `SPR_TABLE` | r/w | RAM address of the sprite table |
 | `0x088` | `SPR_COUNT` | r/w | Number of sprite table entries to draw (0–256) |
 | `0x090` | `SPR_SHEET` | r/w | RAM address of the sprite sheet |
+| `0x0A0` | `CLIP_X0` | r/w | Clip rectangle, left (inclusive) |
+| `0x0A8` | `CLIP_Y0` | r/w | Clip rectangle, top (inclusive) |
+| `0x0B0` | `CLIP_X1` | r/w | Clip rectangle, right (exclusive) |
+| `0x0B8` | `CLIP_Y1` | r/w | Clip rectangle, bottom (exclusive) |
 | `0x400`–`0x7FF` | `PALETTE` | r/w | 256 entries of 32-bit `0x00RRGGBB` |
 
 **The blitter** runs a whole rectangle operation as soon as `BLT_CMD` is written,
-clipped to the screen. Its writes occupy the front-side bus (8 bytes per tick), so a
-big blit briefly slows the cores' RAM accesses.
+clipped to the clip rectangle (normally the whole screen). Its writes occupy the
+front-side bus (8 bytes per tick), so a big blit briefly slows the cores' RAM accesses.
+A window manager sets the clip rectangle to a window before letting an app draw in it.
+
+**Text** (command 4) draws the zero-terminated string at `BLT_SRC` with the chip's
+built-in 3×5 font ROM, in colour `BLT_COLOR`, starting at (`BLT_X`, `BLT_Y`). Each font
+dot is `BLT_W` pixels square (1–16), characters advance 4 dots and a newline moves down
+6 dots. The font covers ASCII 32–95; lower case is drawn as upper case. At most 1024
+characters are drawn per command.
 
 ### Sprites
 
@@ -392,6 +405,25 @@ Four voices, mixed to mono at 48 kHz. Voice `n`'s registers start at
 | 6 | Start |
 | 7 | Select |
 
+### Mouse and keyboard
+
+| Address | Meaning |
+|---|---|
+| `0xF000_3010` | Mouse x, in screen pixels (0–639) |
+| `0xF000_3018` | Mouse y (0–359) |
+| `0xF000_3020` | Mouse buttons: bit 0 left, bit 1 right |
+| `0xF000_3028` | Keyboard: reading pops the next typed key (0 if none) |
+| `0xF000_3030` | Keyboard: keys waiting (up to 64) |
+
+Typed keys are ASCII, with `8` backspace, `9` tab, `10` enter and `27` escape, plus
+`0x81`–`0x84` up, down, left, right, `0x85` delete, `0x86` home and `0x87` end. The
+gamepads and the keyboard work side by side: the same key press can be a gamepad
+button and a typed key.
+
+The console hides the host's mouse pointer once a program reads the mouse (the
+program then draws its own, usually as a sprite), and stops treating Esc as "quit"
+once a program reads the keyboard.
+
 ## 13. Thermal model
 
 The package is modelled as one lump with heat capacity *C* = 5.5 J/°C and thermal
@@ -435,7 +467,24 @@ power grows faster than the clock: `55 W × (f / 100 MHz)^1.5`. With both cores 
 
 `cpuid` leaf 4 reports the actual clock speed.
 
-## 14. Roadmap
+## 14. Disk
+
+A 4 MiB disk of 512-byte sectors (the console keeps it in a file, `maia-disk.img`
+by default). Transfers are DMA: the disk copies whole sectors to or from RAM in one
+command, using the front-side bus as it goes.
+
+| Offset | Register | Meaning |
+|---|---|---|
+| `+0x00` | `SECTOR` | First sector of the transfer |
+| `+0x08` | `ADDR` | RAM address |
+| `+0x10` | `COUNT` | Number of sectors |
+| `+0x18` | `CMD` | Writing runs a command: 1 read (disk → RAM), 2 write (RAM → disk) |
+| `+0x20` | `STATUS` | 0 if the last command worked, 1 if it was out of range |
+| `+0x28` | `SIZE` | Size of the disk in sectors |
+
+MaiaOS formats the disk with its own little file system, MaiaFS (see `maiaos/`).
+
+## 15. Roadmap
 
 Done:
 
@@ -447,6 +496,8 @@ Done:
 * Video chip with blitter and sprites, sound chip, input
 * Cooler choice (stock or AIO) and overclocking
 * The Maia console, Pong, and *Aethori: The Varek Assault*
+* Mouse, keyboard, real-time clock, disk, blitter text and clipping
+* Pleione, a compiled language, and MaiaOS, a desktop written in it
 
 Ideas for later:
 
@@ -455,3 +506,5 @@ Ideas for later:
 * A threaded dual-core mode (faster, but no longer step-for-step repeatable)
 * Faults that call a handler instead of stopping the core
 * More games
+* MaiaOS 2: launching Pong and Aethori from the desktop, and user/kernel mode with
+  memory protection

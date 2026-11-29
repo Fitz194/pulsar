@@ -1,0 +1,369 @@
+// Terminal: a command line for MaiaOS. Type HELP to see the commands.
+
+const T_COLS = 72;
+const T_ROWS = 23;               // output lines kept on screen
+const T_STRIDE = 80;
+const T_LINE_H = 7;
+const T_INPUT_MAX = 64;
+
+var t_lines: [1840]byte;         // T_ROWS lines of T_STRIDE bytes
+var t_count: int;                // lines in use (the last is being written)
+var t_col: int;
+var t_input: [72]byte;
+var t_in_len: int;
+var t_last: [72]byte;            // the previous command, for the up arrow
+var t_started: int;
+var t_file: [8704]byte;          // for CAT and WRITE
+
+fn t_newline() {
+    if (t_count >= T_ROWS) {
+        memcpy(&t_lines[0], &t_lines[T_STRIDE], (T_ROWS - 1) * T_STRIDE);
+        t_count = T_ROWS - 1;
+    }
+    memset(&t_lines[t_count * T_STRIDE], 0, T_STRIDE);
+    t_count += 1;
+    t_col = 0;
+}
+
+fn t_putc(c: int) {
+    if (t_count == 0) {
+        t_newline();
+    }
+    if (c == '\n') {
+        t_newline();
+        return;
+    }
+    if (t_col >= T_COLS) {
+        t_newline();
+    }
+    var row: *byte = &t_lines[(t_count - 1) * T_STRIDE];
+    row[t_col] = upper(c);
+    t_col += 1;
+    row[t_col] = 0;
+}
+
+fn t_print(s: *byte) {
+    while (*s != 0) {
+        t_putc(*s);
+        s += 1;
+    }
+}
+
+fn t_println(s: *byte) {
+    t_print(s);
+    t_putc('\n');
+}
+
+fn t_clear() {
+    t_count = 0;
+    t_col = 0;
+}
+
+fn terminal_open() {
+    if (!t_started) {
+        t_started = 1;
+        t_println("MAIAOS 1.0 TERMINAL");
+        t_println("TYPE HELP FOR A LIST OF COMMANDS.");
+        t_putc('\n');
+    }
+}
+
+// Splits the input into the command word and the rest.
+var t_cmd: [72]byte;
+var t_arg: *byte;
+
+fn t_split() {
+    var i: int = 0;
+    while (t_input[i] == ' ') {
+        i += 1;
+    }
+    var n: int = 0;
+    while (t_input[i] != 0 && t_input[i] != ' ') {
+        t_cmd[n] = t_input[i];
+        n += 1;
+        i += 1;
+    }
+    t_cmd[n] = 0;
+    while (t_input[i] == ' ') {
+        i += 1;
+    }
+    t_arg = &t_input[i];
+}
+
+fn t_is(name: *byte) -> int {
+    return streq(&t_cmd[0], name);
+}
+
+fn t_app_named(name: *byte) -> int {
+    for (var i: int = 0; i < APP_COUNT; i += 1) {
+        if (streq(apps[i].name, name)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn t_cmd_ls() {
+    var n: int = 0;
+    for (var i: int = 0; i < FS_FILES; i += 1) {
+        if (fs_dir[i].used) {
+            sb_clear();
+            sb_str("  ");
+            sb_str(&fs_dir[i].name[0]);
+            while (sb_n < 20) {
+                sb_char(' ');
+            }
+            sb_int(fs_dir[i].size);
+            sb_str(" BYTES");
+            t_println(sb_get());
+            n += 1;
+        }
+    }
+    sb_clear();
+    sb_int(n);
+    sb_str(" FILE(S), ");
+    sb_int(fs_used_bytes());
+    sb_str(" BYTES");
+    t_println(sb_get());
+}
+
+fn t_cmd_cat() {
+    if (t_is("CAT") && *t_arg == 0) {
+        t_println("USAGE: CAT NAME");
+        return;
+    }
+    var n: int = fs_read(t_arg, &t_file[0], 8192);
+    if (n < 0) {
+        t_print("NO SUCH FILE: ");
+        t_println(t_arg);
+        return;
+    }
+    t_file[n] = 0;
+    if (ends_with(t_arg, ".IMG")) {
+        t_println("THAT'S A PICTURE - OPEN IT IN PAINT.");
+        return;
+    }
+    t_print(&t_file[0]);
+    if (n > 0 && t_file[n - 1] != '\n') {
+        t_putc('\n');
+    }
+}
+
+fn t_cmd_write() {
+    // WRITE NAME SOME TEXT
+    var name: [16]byte;
+    var i: int = 0;
+    while (t_arg[i] != 0 && t_arg[i] != ' ' && i < 15) {
+        name[i] = t_arg[i];
+        i += 1;
+    }
+    name[i] = 0;
+    if (i == 0) {
+        t_println("USAGE: WRITE NAME TEXT");
+        return;
+    }
+    while (t_arg[i] == ' ') {
+        i += 1;
+    }
+    var body: *byte = t_arg + i;
+    var len: int = strlen(body);
+    memcpy(&t_file[0], body, len);
+    t_file[len] = '\n';
+    if (fs_write(&name[0], &t_file[0], len + 1)) {
+        t_print("WROTE ");
+        t_println(&name[0]);
+    } else {
+        t_println("THE DISK IS FULL.");
+    }
+}
+
+fn t_cmd_cpu() {
+    var id: int = cpuid(0);
+    sb_clear();
+    for (var i: int = 0; i < 8; i += 1) {
+        sb_char((id >> (i * 8)) & 255);
+    }
+    sb_str("  MODEL ");
+    sb_hex(cpuid(1), 4);
+    sb_str("  ");
+    sb_int(cpuid(3));
+    sb_str(" CORES @ ");
+    sb_int(cpuid(4) / 1000000);
+    sb_str(" MHZ");
+    t_println(sb_get());
+    t_println("1:32 SCALE PENTIUM D (MAY 2005)");
+    t_println("L1 16+16 KB, L2 1 MB, 64-BIT, MMX-STYLE SIMD");
+}
+
+fn t_cmd_temp() {
+    var t: int = cpu_temp();
+    sb_clear();
+    sb_str("CPU ");
+    sb_int(t / 100);
+    sb_char('.');
+    sb_int(t / 10 % 10);
+    sb_str(" C");
+    if (cpu_throttling()) {
+        sb_str("  (THROTTLING!)");
+    }
+    t_println(sb_get());
+}
+
+fn t_cmd_free() {
+    var total: int = disk_sectors() * SECTOR / 1024;
+    sb_clear();
+    sb_str("DISK: ");
+    sb_int(total);
+    sb_str(" KB, ");
+    sb_int(fs_count());
+    sb_str(" OF 16 FILE SLOTS USED, ");
+    sb_int((fs_used_bytes() + 1023) / 1024);
+    sb_str(" KB OF FILES");
+    t_println(sb_get());
+    sb_clear();
+    sb_str("MAIAOS IN RAM: ");
+    sb_int((&os_end[0] as int - 0x1000) / 1024);
+    sb_str(" KB");
+    t_println(sb_get());
+}
+
+fn t_cmd_help() {
+    t_println("HELP           THIS LIST");
+    t_println("LS             LIST FILES");
+    t_println("CAT NAME       SHOW A FILE");
+    t_println("WRITE NAME TXT SAVE A ONE-LINE FILE");
+    t_println("RM NAME        DELETE A FILE");
+    t_println("EDIT NAME      OPEN A FILE IN NOTES");
+    t_println("OPEN APP       OPEN NOTES, PAINT, FILES, MONITOR...");
+    t_println("CPU  TEMP  FREE  TIME  UPTIME  VER");
+    t_println("ECHO TEXT  BEEP  CLEAR");
+}
+
+fn t_run() {
+    t_split();
+    if (t_cmd[0] == 0) {
+        return;
+    }
+    if (t_is("HELP") || t_is("?")) {
+        t_cmd_help();
+    } else if (t_is("LS") || t_is("DIR")) {
+        t_cmd_ls();
+    } else if (t_is("CAT") || t_is("TYPE")) {
+        t_cmd_cat();
+    } else if (t_is("WRITE")) {
+        t_cmd_write();
+    } else if (t_is("RM") || t_is("DEL")) {
+        if (fs_delete(t_arg)) {
+            t_print("DELETED ");
+            t_println(t_arg);
+        } else {
+            t_print("NO SUCH FILE: ");
+            t_println(t_arg);
+        }
+    } else if (t_is("EDIT")) {
+        if (*t_arg == 0) {
+            t_println("USAGE: EDIT NAME");
+        } else {
+            notes_load(t_arg);
+            open_app(APP_NOTES);
+        }
+    } else if (t_is("OPEN") || t_is("RUN")) {
+        var app: int = t_app_named(t_arg);
+        if (app < 0) {
+            t_println("APPS: NOTES PAINT TERMINAL FILES MONITOR LIFE ABOUT");
+        } else {
+            open_app(app);
+        }
+    } else if (t_is("CLEAR") || t_is("CLS")) {
+        t_clear();
+    } else if (t_is("ECHO")) {
+        t_println(t_arg);
+    } else if (t_is("CPU")) {
+        t_cmd_cpu();
+    } else if (t_is("TEMP")) {
+        t_cmd_temp();
+    } else if (t_is("FREE") || t_is("DF")) {
+        t_cmd_free();
+    } else if (t_is("TIME") || t_is("DATE")) {
+        sb_clear();
+        sb_date(rtc());
+        sb_str("  ");
+        sb_time(rtc());
+        t_println(sb_get());
+    } else if (t_is("UPTIME")) {
+        var s: int = frame_count / 60;
+        sb_clear();
+        sb_str("UP ");
+        sb_int(s / 3600);
+        sb_str("H ");
+        sb_int2(s / 60 % 60);
+        sb_str("M ");
+        sb_int2(s % 60);
+        sb_str("S");
+        t_println(sb_get());
+    } else if (t_is("VER")) {
+        t_println("MAIAOS 1.0 ON THE PULSAR D, WRITTEN IN PLEIONE");
+    } else if (t_is("BEEP")) {
+        tone(0, 523, 80, WAVE_SQUARE, 120);
+        t_println("BEEP!");
+    } else {
+        t_print("UNKNOWN COMMAND: ");
+        t_println(&t_cmd[0]);
+        t_println("TYPE HELP FOR A LIST.");
+    }
+}
+
+fn terminal_key(k: int) {
+    if (k == K_ENTER) {
+        t_print("> ");
+        t_println(&t_input[0]);
+        strncpy(&t_last[0], &t_input[0], 72);
+        t_run();
+        t_in_len = 0;
+        t_input[0] = 0;
+    } else if (k == K_BACKSPACE) {
+        if (t_in_len > 0) {
+            t_in_len -= 1;
+            t_input[t_in_len] = 0;
+        }
+    } else if (k == K_UP) {
+        strncpy(&t_input[0], &t_last[0], 72);
+        t_in_len = strlen(&t_input[0]);
+    } else if (k == K_ESCAPE) {
+        t_in_len = 0;
+        t_input[0] = 0;
+    } else if (k >= 32 && k < 127 && t_in_len < T_INPUT_MAX) {
+        t_input[t_in_len] = upper(k);
+        t_in_len += 1;
+        t_input[t_in_len] = 0;
+    }
+}
+
+fn terminal_tick() -> int {
+    return frame_count % 30 == 0;    // blink the cursor
+}
+
+fn terminal_draw(x: int, y: int, w: int, h: int) {
+    fill(x, y, w, h, C_TERM_BG);
+    var rows: int = (h - 8) / T_LINE_H;
+    // Show the newest lines, leaving the last row for the prompt.
+    var first: int = max(0, t_count - (rows - 1));
+    var row: int = 0;
+    for (var i: int = first; i < t_count; i += 1) {
+        text(x + 4, y + 4 + row * T_LINE_H, &t_lines[i * T_STRIDE], C_TERM_FG);
+        row += 1;
+    }
+    // An unfinished line (from t_print) shares the prompt's row; normally the
+    // last line is empty, so the prompt goes there.
+    if (row > 0 && t_col == 0) {
+        row -= 1;
+    }
+    var py: int = y + 4 + row * T_LINE_H;
+    sb_clear();
+    sb_str("> ");
+    sb_str(&t_input[0]);
+    text(x + 4, py, sb_get(), C_WHITE);
+    if (frame_count / 30 % 2 == 0) {
+        fill(x + 4 + (t_in_len + 2) * FONT_W, py, 3, 5, C_TERM_FG);
+    }
+}

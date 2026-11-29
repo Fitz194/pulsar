@@ -549,6 +549,10 @@ struct App<'a> {
     /// Buttons pressed since the last frame, so a quick tap (pressed and
     /// released between two frames) still reaches the game.
     tapped: [u8; 2],
+    /// Mouse buttons held, and pressed since the last frame (so a click
+    /// quicker than a frame still reaches the program).
+    mouse_held: u8,
+    mouse_tapped: u8,
     fb: Vec<u32>,
     samples: Vec<f32>,
     #[cfg(feature = "audio")]
@@ -576,6 +580,8 @@ impl App<'_> {
             self.input[1] | self.tapped[1],
         ];
         self.tapped = [0; 2];
+        self.m.bus.mouse_buttons = self.mouse_held | self.mouse_tapped;
+        self.mouse_tapped = 0;
         self.m.run_frame();
         self.frames += 1;
         flush_console(self.m);
@@ -767,15 +773,16 @@ impl ApplicationHandler for App<'_> {
                     _ => 0,
                 };
                 if state == ElementState::Pressed {
-                    self.m.bus.mouse_buttons |= bit;
+                    self.mouse_held |= bit;
+                    self.mouse_tapped |= bit;
                 } else {
-                    self.m.bus.mouse_buttons &= !bit;
+                    self.mouse_held &= !bit;
                 }
             }
             // Don't leave keys stuck down if the window loses focus mid-press.
             WindowEvent::Focused(false) => {
                 self.input = [0; 2];
-                self.m.bus.mouse_buttons = 0;
+                self.mouse_held = 0;
             }
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::Resized(_) => {
@@ -841,6 +848,8 @@ fn windowed(m: &mut Machine, o: &Options) -> ExitCode {
         surface: None,
         input: [0; 2],
         tapped: [0; 2],
+        mouse_held: 0,
+        mouse_tapped: 0,
         fb: vec![0u32; FB_BYTES],
         samples: vec![0.0f32; (SAMPLE_RATE / 60) as usize],
         #[cfg(feature = "audio")]

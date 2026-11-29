@@ -1,0 +1,58 @@
+// MaiaOS starts here.
+
+extern var os_end: [8]byte;      // the end of the system in RAM (see below)
+
+fn boot_screen() {
+    // A short splash: the night sky, the name, a progress bar and a chime.
+    var notes: [3]int;
+    notes[0] = 523;
+    notes[1] = 659;
+    notes[2] = 784;
+    for (var f: int = 0; f < 50; f += 1) {
+        if (f % 8 == 0 && f / 8 < 3) {
+            tone(f / 8, notes[f / 8], 45, WAVE_TRIANGLE, 500 - f * 10);
+        }
+        var band: int = (SCREEN_H + 15) / 16;
+        for (var i: int = 0; i < 16; i += 1) {
+            fill(0, i * band, SCREEN_W, band, C_SKY + i / 2);
+        }
+        big_star(SCREEN_W / 2 - 58, 149, C_STAR);
+        text_scaled(SCREEN_W / 2 - 46, 140, "MAIAOS", C_WHITE, 4);
+        text_centred(0, 172, SCREEN_W, "PULSAR D  -  WRITTEN IN PLEIONE", C_STAR_DIM);
+        fill(SCREEN_W / 2 - 60, 196, 120, 5, C_SKY + 8);
+        fill(SCREEN_W / 2 - 60, 196, f * 120 / 49, 5, C_ACCENT);
+        wait_frame();
+    }
+}
+
+fn main() {
+    log("MaiaOS 1.0 starting on the Pulsar D\n");
+    init_palette();
+    build_icons();
+    init_sky();
+    fs_init();
+
+    def_app(APP_NOTES, "NOTES", 336, 124, 296, 230, notes_open, notes_close, notes_draw, notes_key, notes_mouse, notes_tick);
+    def_app(APP_PAINT, "PAINT", 120, 60, 234, 162, paint_open, paint_close, paint_draw, null, paint_mouse, paint_tick);
+    def_app(APP_TERMINAL, "TERMINAL", 336, 18, 304, 186, terminal_open, null, terminal_draw, terminal_key, null, terminal_tick);
+    def_app(APP_FILES, "FILES", 420, 40, 200, 214, null, null, files_draw, null, files_mouse, null);
+    def_app(APP_MONITOR, "MONITOR", 78, 18, 252, 145, null, null, monitor_draw, null, null, monitor_tick);
+    def_app(APP_LIFE, "LIFE", 78, 160, 266, 199, life_open_win, life_close_win, life_draw, null, life_mouse, life_tick);
+    def_app(APP_ABOUT, "ABOUT", 190, 110, 260, 134, null, null, about_draw, null, null, null);
+
+    boot_screen();
+    init_pointer();
+    if (fs_formatted_now) {
+        // First boot: say hello.
+        notes_load("README.TXT");
+        open_app(APP_NOTES);
+    }
+    log("MaiaOS: desktop ready\n");
+    run_desktop();
+}
+
+asm {
+.align 8
+os_end:
+    .dword 0
+}

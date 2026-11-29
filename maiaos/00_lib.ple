@@ -1,0 +1,309 @@
+// MaiaOS 1.0 — a simple desktop for the Pulsar D, written in Pleione.
+//
+// This file: hardware addresses and the small runtime the rest of the
+// system uses (memory, strings, numbers, time and sound).
+//
+// Files are compiled in name order, so constants and structs that other
+// files need live in the low-numbered ones.
+
+const CONSOLE = 0xF0000000;
+const RTC = 0xF0000018;
+const VIDEO = 0xF0001000;
+const SOUND = 0xF0002000;
+const INPUT = 0xF0003000;
+const THERMAL = 0xF0004000;
+const DISK = 0xF0005000;
+
+const SCREEN_W = 640;
+const SCREEN_H = 360;
+
+// Control registers and interrupt bits used to wait for the next frame.
+const CSR_IPEND = 4;
+const CSR_IMASK = 5;
+const IRQ_VBLANK = 1;
+
+// Keys from the keyboard queue.
+const K_BACKSPACE = 8;
+const K_TAB = 9;
+const K_ENTER = 10;
+const K_ESCAPE = 27;
+const K_UP = 0x81;
+const K_DOWN = 0x82;
+const K_LEFT = 0x83;
+const K_RIGHT = 0x84;
+const K_DELETE = 0x85;
+const K_HOME = 0x86;
+const K_END = 0x87;
+
+// ---- the debug console (seen in the terminal that runs maia) ---------------
+
+fn putc(c: int) {
+    var p: *byte = CONSOLE as *byte;
+    *p = c;
+}
+
+fn log(s: *byte) {
+    while (*s != 0) {
+        putc(*s);
+        s += 1;
+    }
+}
+
+// ---- memory -----------------------------------------------------------------
+
+fn memset(d: *byte, v: int, n: int) {
+    for (var i: int = 0; i < n; i += 1) {
+        d[i] = v;
+    }
+}
+
+// Fills n 8-byte words (much quicker than memset for big buffers).
+fn memset64(d: *int, v: int, words: int) {
+    for (var i: int = 0; i < words; i += 1) {
+        d[i] = v;
+    }
+}
+
+fn memcpy(d: *byte, s: *byte, n: int) {
+    for (var i: int = 0; i < n; i += 1) {
+        d[i] = s[i];
+    }
+}
+
+// ---- strings ----------------------------------------------------------------
+
+fn strlen(s: *byte) -> int {
+    var n: int = 0;
+    while (s[n] != 0) {
+        n += 1;
+    }
+    return n;
+}
+
+fn streq(a: *byte, b: *byte) -> int {
+    var i: int = 0;
+    while (a[i] == b[i]) {
+        if (a[i] == 0) {
+            return 1;
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+// Copies at most max-1 characters and always ends the copy with a zero.
+fn strncpy(d: *byte, s: *byte, max: int) {
+    var i: int = 0;
+    while (s[i] != 0 && i < max - 1) {
+        d[i] = s[i];
+        i += 1;
+    }
+    d[i] = 0;
+}
+
+fn upper(c: int) -> int {
+    if (c >= 'a' && c <= 'z') {
+        return c - 32;
+    }
+    return c;
+}
+
+fn ends_with(s: *byte, tail: *byte) -> int {
+    var n: int = strlen(s);
+    var m: int = strlen(tail);
+    if (m > n) {
+        return 0;
+    }
+    return streq(s + (n - m), tail);
+}
+
+fn min(a: int, b: int) -> int {
+    if (a < b) {
+        return a;
+    }
+    return b;
+}
+
+fn max(a: int, b: int) -> int {
+    if (a > b) {
+        return a;
+    }
+    return b;
+}
+
+fn clamp(v: int, lo: int, hi: int) -> int {
+    return max(lo, min(v, hi));
+}
+
+// ---- a string builder for labels and messages ------------------------------
+//
+// sb_clear(); sb_str("TEMP "); sb_int(52); text(x, y, sb_get(), C_INK);
+
+var sb: [256]byte;
+var sb_n: int;
+
+fn sb_clear() {
+    sb_n = 0;
+    sb[0] = 0;
+}
+
+fn sb_char(c: int) {
+    if (sb_n < 255) {
+        sb[sb_n] = c;
+        sb_n += 1;
+        sb[sb_n] = 0;
+    }
+}
+
+fn sb_str(s: *byte) {
+    while (*s != 0) {
+        sb_char(*s);
+        s += 1;
+    }
+}
+
+fn sb_int(n: int) {
+    var digits: [24]byte;
+    var i: int = 0;
+    if (n < 0) {
+        sb_char('-');
+        n = -n;
+    }
+    if (n == 0) {
+        sb_char('0');
+        return;
+    }
+    while (n > 0) {
+        digits[i] = n % 10 + '0';
+        n = n / 10;
+        i += 1;
+    }
+    while (i > 0) {
+        i -= 1;
+        sb_char(digits[i]);
+    }
+}
+
+// Two digits with a leading zero: 7 -> "07".
+fn sb_int2(n: int) {
+    sb_char(n / 10 % 10 + '0');
+    sb_char(n % 10 + '0');
+}
+
+fn sb_hex(n: int, digits: int) {
+    for (var i: int = digits - 1; i >= 0; i -= 1) {
+        var d: int = (n >> (i * 4)) & 15;
+        if (d < 10) {
+            sb_char('0' + d);
+        } else {
+            sb_char('A' + d - 10);
+        }
+    }
+}
+
+fn sb_get() -> *byte {
+    return &sb[0];
+}
+
+// ---- time -------------------------------------------------------------------
+//
+// The real-time clock counts local seconds since 1 January 1970.
+
+var date_year: int;
+var date_month: int;
+var date_day: int;
+
+fn rtc() -> int {
+    var p: *int = RTC as *int;
+    return *p;
+}
+
+// Days since 1970 -> year, month and day (Howard Hinnant's algorithm).
+fn civil_from_days(days: int) {
+    var z: int = days + 719468;
+    var era: int = z / 146097;
+    if (z < 0) {
+        era = (z - 146096) / 146097;
+    }
+    var doe: int = z - era * 146097;
+    var yoe: int = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    var doy: int = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    var mp: int = (5 * doy + 2) / 153;
+    date_day = doy - (153 * mp + 2) / 5 + 1;
+    if (mp < 10) {
+        date_month = mp + 3;
+    } else {
+        date_month = mp - 9;
+    }
+    date_year = yoe + era * 400;
+    if (date_month <= 2) {
+        date_year += 1;
+    }
+}
+
+var day_names: [7]*byte = { "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT" };
+var month_names: [12]*byte = { "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC" };
+
+// Appends "SUN 29 NOV 2026".
+fn sb_date(t: int) {
+    var days: int = t / 86400;
+    civil_from_days(days);
+    sb_str(day_names[(days + 4) % 7]);
+    sb_char(' ');
+    sb_int(date_day);
+    sb_char(' ');
+    sb_str(month_names[date_month - 1]);
+    sb_char(' ');
+    sb_int(date_year);
+}
+
+// Appends "14:05:09".
+fn sb_time(t: int) {
+    var s: int = t % 86400;
+    sb_int2(s / 3600);
+    sb_char(':');
+    sb_int2(s / 60 % 60);
+    sb_char(':');
+    sb_int2(s % 60);
+}
+
+// ---- sound ------------------------------------------------------------------
+
+const WAVE_SQUARE = 0;
+const WAVE_TRIANGLE = 1;
+const WAVE_SAW = 2;
+const WAVE_NOISE = 3;
+
+fn tone(voice: int, freq: int, volume: int, wave: int, ms: int) {
+    var v: *int = (SOUND + voice * 0x20) as *int;
+    v[0] = freq;
+    v[1] = volume;
+    v[2] = wave;
+    v[3] = ms;
+}
+
+fn click_sound() {
+    tone(3, 1800, 40, WAVE_SQUARE, 8);
+}
+
+// ---- random numbers (a simple LCG; core 1 keeps its own) -------------------
+
+var rng_state: int = 0x2005;
+
+fn rand() -> int {
+    rng_state = rng_state * 6364136223846793005 + 1442695040888963407;
+    return (rng_state >> 33) & 0x7FFFFFFF;
+}
+
+// ---- temperature ------------------------------------------------------------
+
+// Hundredths of a degree C.
+fn cpu_temp() -> int {
+    var p: *int = THERMAL as *int;
+    return p[0];
+}
+
+fn cpu_throttling() -> int {
+    var p: *int = THERMAL as *int;
+    return p[1];
+}

@@ -1,0 +1,171 @@
+// Paint: draw with the mouse in 16 colours, and save the picture to disk.
+
+const PT_W = 192;
+const PT_H = 128;
+const PT_X = 36;                   // canvas position in the window
+const PT_Y = 17;
+const PT_BYTES = 24576;            // PT_W * PT_H: exactly 48 sectors
+
+var pt_canvas: [24576]byte;
+var pt_colour: int = 65;           // ink
+var pt_brush: int = 2;
+var pt_last_x: int;
+var pt_last_y: int;
+var pt_drawing: int;
+var pt_loaded: int;
+var pt_name: [16]byte;
+var pt_status: *byte;
+var pt_status_time: int;
+var pt_modified: int;
+
+// The 16 swatches: the 15 art colours and the paper colour.
+fn pt_swatch(i: int) -> int {
+    if (i < 15) {
+        return C_ICONS + 1 + i;
+    }
+    return C_PAPER;
+}
+
+fn paint_clear() {
+    memset64(&pt_canvas[0] as *int, 0x4545454545454545, PT_BYTES / 8);   // white (64 + 5)
+    pt_modified = 1;
+}
+
+fn paint_load(name: *byte) {
+    strncpy(&pt_name[0], name, NAME_MAX);
+    if (fs_read(name, &pt_canvas[0], PT_BYTES) != PT_BYTES) {
+        paint_clear();
+    }
+    pt_loaded = 1;
+    pt_modified = 0;
+}
+
+fn paint_save() {
+    if (fs_write(&pt_name[0], &pt_canvas[0], PT_BYTES)) {
+        pt_status = "SAVED";
+        pt_modified = 0;
+        tone(2, 880, 50, WAVE_TRIANGLE, 60);
+    } else {
+        pt_status = "DISK FULL!";
+    }
+    pt_status_time = frame_count;
+}
+
+fn paint_open() {
+    if (!pt_loaded) {
+        paint_load("PAINT.IMG");
+    }
+}
+
+fn paint_close() {
+    if (pt_modified) {
+        paint_save();
+    }
+}
+
+fn pt_dot(x: int, y: int) {
+    for (var dy: int = 0; dy < pt_brush; dy += 1) {
+        for (var dx: int = 0; dx < pt_brush; dx += 1) {
+            var px: int = x + dx;
+            var py: int = y + dy;
+            if (px >= 0 && px < PT_W && py >= 0 && py < PT_H) {
+                pt_canvas[py * PT_W + px] = pt_colour;
+            }
+        }
+    }
+}
+
+// A line of dots, so quick strokes don't leave gaps.
+fn pt_line(x0: int, y0: int, x1: int, y1: int) {
+    var steps: int = max(max(x1 - x0, x0 - x1), max(y1 - y0, y0 - y1));
+    if (steps == 0) {
+        pt_dot(x0, y0);
+        return;
+    }
+    for (var i: int = 0; i <= steps; i += 1) {
+        pt_dot(x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps);
+    }
+}
+
+fn paint_mouse(x: int, y: int, event: int) {
+    var cx: int = x - PT_X;
+    var cy: int = y - PT_Y;
+    if (event == M_DOWN) {
+        // Swatches: two columns of eight.
+        if (x >= 4 && x < 30 && y >= PT_Y && y < PT_Y + 8 * 13) {
+            var i: int = (y - PT_Y) / 13 * 2 + (x - 4) / 13;
+            pt_colour = pt_swatch(i);
+            click_sound();
+            return;
+        }
+        if (inside(x, y, 4, 3, 36, 11)) {
+            paint_clear();
+            return;
+        }
+        if (inside(x, y, 44, 3, 32, 11)) {
+            paint_save();
+            return;
+        }
+        if (inside(x, y, 84, 3, 40, 11)) {
+            pt_brush = pt_brush % 6 + 2;    // 2, 4, 6
+            if (pt_brush > 6) {
+                pt_brush = 2;
+            }
+            return;
+        }
+        if (cx >= 0 && cx < PT_W && cy >= 0 && cy < PT_H) {
+            pt_drawing = 1;
+            pt_modified = 1;
+            pt_last_x = cx;
+            pt_last_y = cy;
+            pt_dot(cx, cy);
+        }
+    } else if (event == M_DRAG && pt_drawing) {
+        pt_line(pt_last_x, pt_last_y, cx, cy);
+        pt_last_x = cx;
+        pt_last_y = cy;
+    } else if (event == M_UP) {
+        pt_drawing = 0;
+    }
+}
+
+fn paint_tick() -> int {
+    if (pt_status != null && frame_count - pt_status_time > 120) {
+        pt_status = null;
+        return 1;
+    }
+    return 0;
+}
+
+fn paint_draw(x: int, y: int, w: int, h: int) {
+    button(x + 4, y + 3, 36, "CLEAR", false);
+    button(x + 44, y + 3, 32, "SAVE", false);
+    sb_clear();
+    sb_str("BRUSH ");
+    sb_int(pt_brush);
+    button(x + 84, y + 3, 40, sb_get(), false);
+    if (pt_status != null) {
+        text(x + w - text_width(pt_status) - 6, y + 6, pt_status, C_GOOD);
+    } else {
+        sb_clear();
+        sb_str(&pt_name[0]);
+        if (pt_modified) {
+            sb_str(" *");
+        }
+        text(x + w - text_width(sb_get()) - 6, y + 6, sb_get(), C_DIM);
+    }
+    // Swatches.
+    for (var i: int = 0; i < 16; i += 1) {
+        var sx: int = x + 4 + (i % 2) * 13;
+        var sy: int = y + PT_Y + (i / 2) * 13;
+        var c: int = pt_swatch(i);
+        if (c == pt_colour) {
+            fill(sx - 1, sy - 1, 13, 13, C_ACCENT);
+        }
+        fill(sx, sy, 11, 11, C_LINE);
+        fill(sx + 1, sy + 1, 9, 9, c);
+    }
+    // The canvas.
+    outline(x + PT_X - 1, y + PT_Y - 1, PT_W + 2, PT_H + 2, C_LINE);
+    copy(x + PT_X, y + PT_Y, PT_W, PT_H, &pt_canvas[0], PT_W, true);
+}

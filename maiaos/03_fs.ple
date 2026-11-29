@@ -1,0 +1,162 @@
+// MaiaFS: a tiny file system on the Maia disk.
+//
+//   sector 0        the superblock: "MAIAFS01"
+//   sector 1        the directory: 16 entries of 32 bytes
+//   sector 16 on    16 file slots of 64 sectors (32 KiB) each
+//
+// Each file lives in its own slot, so there's nothing to fragment.
+
+const SECTOR = 512;
+const FS_FILES = 16;
+const FS_SLOT_SECTORS = 64;
+const FS_MAX_SIZE = 32768;
+const FS_DATA_START = 16;
+const NAME_MAX = 16;
+
+const DISK_READ = 1;
+const DISK_WRITE = 2;
+
+struct DirEnt {
+    name: [16]byte;
+    size: int;
+    used: int;
+}
+
+var fs_super: [512]byte;
+var fs_dir: [16]DirEnt;          // exactly one sector
+var fs_formatted_now: int;       // set when this boot created a fresh disk
+
+// Moves `count` sectors between the disk and RAM. Returns 0 if it worked.
+fn disk_io(cmd: int, sector: int, addr: *byte, count: int) -> int {
+    var d: *int = DISK as *int;
+    d[0] = sector;
+    d[1] = addr as int;
+    d[2] = count;
+    d[3] = cmd;
+    return d[4];
+}
+
+fn disk_sectors() -> int {
+    var d: *int = DISK as *int;
+    return d[5];
+}
+
+fn fs_flush_dir() {
+    disk_io(DISK_WRITE, 1, &fs_dir[0] as *byte, 1);
+}
+
+fn fs_init() {
+    disk_io(DISK_READ, 0, &fs_super[0], 1);
+    var magic: *byte = "MAIAFS01";
+    var ok: int = 1;
+    for (var i: int = 0; i < 8; i += 1) {
+        if (fs_super[i] != magic[i]) {
+            ok = 0;
+        }
+    }
+    if (ok) {
+        disk_io(DISK_READ, 1, &fs_dir[0] as *byte, 1);
+        log("MaiaFS: disk mounted\n");
+        return;
+    }
+    log("MaiaFS: blank disk, formatting\n");
+    memset(&fs_super[0], 0, SECTOR);
+    strncpy(&fs_super[0], magic, 9);
+    disk_io(DISK_WRITE, 0, &fs_super[0], 1);
+    memset(&fs_dir[0] as *byte, 0, SECTOR);
+    fs_flush_dir();
+    fs_formatted_now = 1;
+    var readme: *byte = "WELCOME TO MAIAOS!\n\nTHIS IS NOTES. TYPE ANYWHERE TO EDIT, THEN PRESS SAVE.\n\nDOUBLE-CLICK AN ICON ON THE LEFT TO OPEN AN APP.\nDRAG A WINDOW BY ITS TITLE BAR, AND CLOSE IT WITH\nTHE BOX IN ITS TOP-LEFT CORNER.\n\nNOTES, PAINT AND THE TERMINAL SAVE TO THE MAIA DISK,\nSO YOUR WORK IS STILL HERE NEXT TIME.\n\nTRY THE TERMINAL: TYPE HELP.\n\nLIFE RUNS ON THE SECOND CORE - WATCH IT IN MONITOR.\n";
+    fs_write("README.TXT", readme, strlen(readme));
+    var notes: *byte = "MY NOTES\n";
+    fs_write("NOTES.TXT", notes, strlen(notes));
+}
+
+// The directory slot holding `name`, or -1.
+fn fs_find(name: *byte) -> int {
+    for (var i: int = 0; i < FS_FILES; i += 1) {
+        if (fs_dir[i].used && streq(&fs_dir[i].name[0], name)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// Saves a file, replacing any old one. Returns 1 if it worked.
+fn fs_write(name: *byte, data: *byte, size: int) -> int {
+    if (size > FS_MAX_SIZE || size < 0 || strlen(name) == 0) {
+        return 0;
+    }
+    var i: int = fs_find(name);
+    if (i < 0) {
+        for (var k: int = 0; k < FS_FILES; k += 1) {
+            if (i < 0 && !fs_dir[k].used) {
+                i = k;
+            }
+        }
+    }
+    if (i < 0) {
+        return 0;
+    }
+    var sectors: int = (size + SECTOR - 1) / SECTOR;
+    if (sectors > 0) {
+        if (disk_io(DISK_WRITE, FS_DATA_START + i * FS_SLOT_SECTORS, data, sectors) != 0) {
+            return 0;
+        }
+    }
+    var e: *DirEnt = &fs_dir[i];
+    memset(&e.name[0], 0, NAME_MAX);
+    strncpy(&e.name[0], name, NAME_MAX);
+    for (var c: int = 0; e.name[c] != 0; c += 1) {
+        e.name[c] = upper(e.name[c]);
+    }
+    e.size = size;
+    e.used = 1;
+    fs_flush_dir();
+    return 1;
+}
+
+// Reads up to `max` bytes of a file into buf, which must have room for
+// `max` rounded up to whole sectors. Returns the size read, or -1.
+fn fs_read(name: *byte, buf: *byte, max: int) -> int {
+    var i: int = fs_find(name);
+    if (i < 0) {
+        return -1;
+    }
+    var n: int = min(fs_dir[i].size, max);
+    var sectors: int = (n + SECTOR - 1) / SECTOR;
+    if (sectors > 0) {
+        disk_io(DISK_READ, FS_DATA_START + i * FS_SLOT_SECTORS, buf, sectors);
+    }
+    return n;
+}
+
+fn fs_delete(name: *byte) -> int {
+    var i: int = fs_find(name);
+    if (i < 0) {
+        return 0;
+    }
+    fs_dir[i].used = 0;
+    fs_flush_dir();
+    return 1;
+}
+
+fn fs_count() -> int {
+    var n: int = 0;
+    for (var i: int = 0; i < FS_FILES; i += 1) {
+        if (fs_dir[i].used) {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+fn fs_used_bytes() -> int {
+    var n: int = 0;
+    for (var i: int = 0; i < FS_FILES; i += 1) {
+        if (fs_dir[i].used) {
+            n += fs_dir[i].size;
+        }
+    }
+    return n;
+}

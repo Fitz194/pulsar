@@ -1,0 +1,244 @@
+// Notes: a small text editor that saves to the Maia disk.
+
+const NOTES_CAP = 8191;
+const NT_LINE_H = 8;
+const NT_TEXT_X = 6;
+const NT_TEXT_Y = 20;
+
+var nt_buf: [8704]byte;        // 8 KiB of text, with room for whole sectors
+var nt_len: int;
+var nt_cur: int;               // cursor position in the text
+var nt_top: int;               // first line shown
+var nt_rows: int = 22;         // lines that fit in the window
+var nt_name: [16]byte;
+var nt_modified: int;
+var nt_status: *byte;
+var nt_status_time: int;
+var nt_line: [128]byte;
+
+fn notes_load(name: *byte) {
+    strncpy(&nt_name[0], name, NAME_MAX);
+    var n: int = fs_read(name, &nt_buf[0], NOTES_CAP);
+    if (n < 0) {
+        n = 0;
+    }
+    nt_len = n;
+    nt_buf[n] = 0;
+    // Start with the cursor at the end, ready to add to the text.
+    nt_cur = n;
+    nt_top = 0;
+    nt_modified = 0;
+    nt_scroll_to_cursor();
+}
+
+fn notes_save() {
+    if (fs_write(&nt_name[0], &nt_buf[0], nt_len)) {
+        nt_modified = 0;
+        nt_status = "SAVED";
+        tone(2, 880, 50, WAVE_TRIANGLE, 60);
+    } else {
+        nt_status = "DISK FULL!";
+        tone(2, 220, 60, WAVE_SQUARE, 120);
+    }
+    nt_status_time = frame_count;
+}
+
+fn notes_open() {
+    if (nt_name[0] == 0) {
+        notes_load("NOTES.TXT");
+    }
+}
+
+// Closing Notes keeps your work.
+fn notes_close() {
+    if (nt_modified) {
+        notes_save();
+    }
+}
+
+// Where line `row` starts (or the end of the text).
+fn nt_line_start(row: int) -> int {
+    var p: int = 0;
+    while (row > 0 && p < nt_len) {
+        if (nt_buf[p] == '\n') {
+            row -= 1;
+        }
+        p += 1;
+    }
+    return p;
+}
+
+fn nt_line_end(p: int) -> int {
+    while (p < nt_len && nt_buf[p] != '\n') {
+        p += 1;
+    }
+    return p;
+}
+
+fn nt_row_of(pos: int) -> int {
+    var row: int = 0;
+    for (var i: int = 0; i < pos; i += 1) {
+        if (nt_buf[i] == '\n') {
+            row += 1;
+        }
+    }
+    return row;
+}
+
+fn nt_col_of(pos: int) -> int {
+    var col: int = 0;
+    while (pos - col > 0 && nt_buf[pos - col - 1] != '\n') {
+        col += 1;
+    }
+    return col;
+}
+
+// The position at a row and column (clamped to that line).
+fn nt_pos_at(row: int, col: int) -> int {
+    var p: int = nt_line_start(row);
+    var e: int = nt_line_end(p);
+    return min(p + max(col, 0), e);
+}
+
+fn nt_insert(c: int) {
+    if (nt_len >= NOTES_CAP) {
+        return;
+    }
+    for (var i: int = nt_len; i > nt_cur; i -= 1) {
+        nt_buf[i] = nt_buf[i - 1];
+    }
+    nt_buf[nt_cur] = c;
+    nt_len += 1;
+    nt_cur += 1;
+    nt_buf[nt_len] = 0;
+    nt_modified = 1;
+}
+
+fn nt_delete(at: int) {
+    if (at < 0 || at >= nt_len) {
+        return;
+    }
+    for (var i: int = at; i < nt_len; i += 1) {
+        nt_buf[i] = nt_buf[i + 1];
+    }
+    nt_len -= 1;
+    if (nt_cur > at) {
+        nt_cur -= 1;
+    }
+    nt_modified = 1;
+}
+
+fn nt_scroll_to_cursor() {
+    var row: int = nt_row_of(nt_cur);
+    if (row < nt_top) {
+        nt_top = row;
+    }
+    if (row >= nt_top + nt_rows) {
+        nt_top = row - nt_rows + 1;
+    }
+}
+
+fn notes_key(k: int) {
+    if (k >= 32 && k < 127) {
+        nt_insert(upper(k));
+    } else if (k == K_ENTER) {
+        nt_insert('\n');
+    } else if (k == K_TAB) {
+        nt_insert(' ');
+        nt_insert(' ');
+    } else if (k == K_BACKSPACE) {
+        nt_delete(nt_cur - 1);
+    } else if (k == K_DELETE) {
+        nt_delete(nt_cur);
+    } else if (k == K_LEFT) {
+        nt_cur = max(nt_cur - 1, 0);
+    } else if (k == K_RIGHT) {
+        nt_cur = min(nt_cur + 1, nt_len);
+    } else if (k == K_UP || k == K_DOWN) {
+        var row: int = nt_row_of(nt_cur);
+        var col: int = nt_col_of(nt_cur);
+        if (k == K_UP && row > 0) {
+            nt_cur = nt_pos_at(row - 1, col);
+        }
+        if (k == K_DOWN && nt_line_end(nt_cur) < nt_len) {
+            nt_cur = nt_pos_at(row + 1, col);
+        }
+    } else if (k == K_HOME) {
+        nt_cur = nt_cur - nt_col_of(nt_cur);
+    } else if (k == K_END) {
+        nt_cur = nt_line_end(nt_cur);
+    }
+    nt_scroll_to_cursor();
+}
+
+fn notes_mouse(x: int, y: int, event: int) {
+    if (event != M_DOWN) {
+        return;
+    }
+    if (inside(x, y, 4, 3, 34, 11)) {
+        notes_save();
+        return;
+    }
+    if (y >= NT_TEXT_Y - 2) {
+        var row: int = nt_top + (y - NT_TEXT_Y + 1) / NT_LINE_H;
+        var col: int = (x - NT_TEXT_X + 2) / FONT_W;
+        nt_cur = nt_pos_at(row, col);
+    }
+}
+
+fn notes_tick() -> int {
+    // Clear the "SAVED" message after two seconds, and blink the cursor.
+    if (nt_status != null && frame_count - nt_status_time > 120) {
+        nt_status = null;
+        return 1;
+    }
+    return frame_count % 30 == 0;
+}
+
+fn notes_draw(x: int, y: int, w: int, h: int) {
+    nt_rows = (h - NT_TEXT_Y - 4) / NT_LINE_H;
+    // Toolbar.
+    button(x + 4, y + 3, 34, "SAVE", false);
+    sb_clear();
+    sb_str(&nt_name[0]);
+    if (nt_modified) {
+        sb_str(" *");
+    }
+    text(x + 46, y + 6, sb_get(), C_INK);
+    if (nt_status != null) {
+        var sw: int = text_width(nt_status);
+        text(x + w - sw - 6, y + 6, nt_status, C_GOOD);
+    } else {
+        sb_clear();
+        sb_int(nt_len);
+        sb_str(" CHARS");
+        text(x + w - text_width(sb_get()) - 6, y + 6, sb_get(), C_DIM);
+    }
+    // The page.
+    fill(x + 2, y + 16, w - 4, h - 18, C_LINE);
+    fill(x + 3, y + 17, w - 6, h - 20, C_FIELD);
+    clip(max(x + 3, 0), max(y + 17, 0), x + w - 3, y + h - 3);
+    var p: int = nt_line_start(nt_top);
+    var row: int = 0;
+    var cur_row: int = nt_row_of(nt_cur) - nt_top;
+    var cur_col: int = nt_col_of(nt_cur);
+    while (row < nt_rows) {
+        var e: int = nt_line_end(p);
+        var n: int = min(e - p, 120);
+        memcpy(&nt_line[0], &nt_buf[p], n);
+        nt_line[n] = 0;
+        var ly: int = y + NT_TEXT_Y + row * NT_LINE_H;
+        text(x + NT_TEXT_X, ly, &nt_line[0], C_INK);
+        if (e >= nt_len) {
+            row = nt_rows;
+        } else {
+            p = e + 1;
+            row += 1;
+        }
+    }
+    // The cursor blinks once a second.
+    if (cur_row >= 0 && cur_row < nt_rows && frame_count / 30 % 2 == 0) {
+        fill(x + NT_TEXT_X + cur_col * FONT_W - 1, y + NT_TEXT_Y + cur_row * NT_LINE_H - 1, 1, 7, C_TITLE);
+    }
+    clip(max(x, 0), max(y, 0), x + w, y + h);
+}

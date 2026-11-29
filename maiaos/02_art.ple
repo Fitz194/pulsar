@@ -1,0 +1,178 @@
+// Pixel art: the mouse pointer (a sprite) and the seven desktop icons.
+//
+// `.` is see-through and 1-f are the art colours (palette 64 + n):
+//   1 ink  2 dark grey  3 grey  4 light grey  5 white  6 violet  7 lilac
+//   8 pink  9 yellow  a orange  b red  c green  d mint  e blue  f sky blue
+//
+// Icons are drawn at 16x16 here and doubled to 32x32 when MaiaOS starts.
+
+const ICON_COUNT = 7;
+const ICON_SIZE = 32;
+
+extern var art_cursor: [256]byte;
+extern var art_icons: [1792]byte;   // 7 icons of 16x16
+
+// The doubled icons, recoloured into palette 64+.
+var icons: [7168]byte;               // 7 icons of 32x32
+
+fn build_icons() {
+    for (var i: int = 0; i < ICON_COUNT; i += 1) {
+        var src: *byte = &art_icons[i * 256];
+        var dst: *byte = &icons[i * 1024];
+        for (var y: int = 0; y < 32; y += 1) {
+            for (var x: int = 0; x < 32; x += 1) {
+                var p: int = src[(y >> 1) * 16 + (x >> 1)];
+                if (p != 0) {
+                    p += C_ICONS;
+                }
+                dst[y * 32 + x] = p;
+            }
+        }
+    }
+}
+
+fn draw_icon(i: int, x: int, y: int) {
+    copy(x, y, ICON_SIZE, ICON_SIZE, &icons[i * 1024], ICON_SIZE, false);
+}
+
+asm {
+.align 8
+art_cursor:
+    .pixels "1..............."
+    .pixels "11.............."
+    .pixels "151............."
+    .pixels "1551............"
+    .pixels "15551..........."
+    .pixels "155551.........."
+    .pixels "1555551........."
+    .pixels "15555551........"
+    .pixels "155555551......."
+    .pixels "1555555551......"
+    .pixels "1555551111......"
+    .pixels "1551551........."
+    .pixels "151.1551........"
+    .pixels "11..1551........"
+    .pixels "1....1551......."
+    .pixels "......11........"
+
+art_icons:
+; 0 Notes: a yellow legal pad
+    .pixels "................"
+    .pixels "..111111111111.."
+    .pixels "..1bbbbbbbbbb1.."
+    .pixels "..111111111111.."
+    .pixels "..199999999991.."
+    .pixels "..192222222291.."
+    .pixels "..199999999991.."
+    .pixels "..192222222291.."
+    .pixels "..199999999991.."
+    .pixels "..192222299991.."
+    .pixels "..199999999991.."
+    .pixels "..192222222291.."
+    .pixels "..199999999991.."
+    .pixels "..199999999991.."
+    .pixels "..111111111111.."
+    .pixels "................"
+; 1 Paint: a framed picture of hills under the sun
+    .pixels "................"
+    .pixels ".11111111111111."
+    .pixels ".1ffffffffffff1."
+    .pixels ".1ffffffff99ff1."
+    .pixels ".1fffffff9999f1."
+    .pixels ".1ffffffff99ff1."
+    .pixels ".1fffcffffffff1."
+    .pixels ".1ffcccfffcfff1."
+    .pixels ".1fcccccfcccff1."
+    .pixels ".1cccccccccccc1."
+    .pixels ".1cccdccccdccc1."
+    .pixels ".1cccccccccccc1."
+    .pixels ".11111111111111."
+    .pixels "...........888.."
+    .pixels "..........8888.."
+    .pixels "...........88..."
+; 2 Terminal: a screen with a prompt
+    .pixels "................"
+    .pixels ".33333333333333."
+    .pixels ".31111111111113."
+    .pixels ".31d11111111113."
+    .pixels ".311d1111111113."
+    .pixels ".3111d111111113."
+    .pixels ".311d1111111113."
+    .pixels ".31d11dddd11113."
+    .pixels ".31111111111113."
+    .pixels ".31111111111113."
+    .pixels ".33333333333333."
+    .pixels "......3333......"
+    .pixels "....33333333...."
+    .pixels "................"
+    .pixels "................"
+    .pixels "................"
+; 3 Files: a folder
+    .pixels "................"
+    .pixels "................"
+    .pixels ".11111.........."
+    .pixels ".1999911111111.."
+    .pixels ".19999999999991."
+    .pixels ".11111111111111."
+    .pixels ".1aaaaaaaaaaaa1."
+    .pixels ".1aaaaaaaaaaaa1."
+    .pixels ".1aaaaaaaaaaaa1."
+    .pixels ".1aaaaaaaaaaaa1."
+    .pixels ".1aaaaaaaaaaaa1."
+    .pixels ".1aaaaaaaaaaaa1."
+    .pixels ".1aaaaaaaaaaaa1."
+    .pixels ".11111111111111."
+    .pixels "................"
+    .pixels "................"
+; 4 Monitor: a screen with a graph
+    .pixels "................"
+    .pixels ".33333333333333."
+    .pixels ".31111111111113."
+    .pixels ".31111111111813."
+    .pixels ".31111111118113."
+    .pixels ".31118111881113."
+    .pixels ".31181811811113."
+    .pixels ".31811188111113."
+    .pixels ".38111111111113."
+    .pixels ".31111111111113."
+    .pixels ".33333333333333."
+    .pixels "......3333......"
+    .pixels "....33333333...."
+    .pixels "................"
+    .pixels "................"
+    .pixels "................"
+; 5 Life: a glider on a grid
+    .pixels "................"
+    .pixels ".11111111111111."
+    .pixels ".14444ccc444441."
+    .pixels ".14444ccc444441."
+    .pixels ".14444ccc444441."
+    .pixels ".14444444444441."
+    .pixels ".144444444ccc41."
+    .pixels ".144444444ccc41."
+    .pixels ".144444444ccc41."
+    .pixels ".14444444444441."
+    .pixels ".1ccc4ccc4ccc41."
+    .pixels ".1ccc4ccc4ccc41."
+    .pixels ".1ccc4ccc4ccc41."
+    .pixels ".14444444444441."
+    .pixels ".11111111111111."
+    .pixels "................"
+; 6 About: the Pleiades, Maia's seven sisters
+    .pixels "................"
+    .pixels "..111111111111.."
+    .pixels ".11111111111111."
+    .pixels ".11111111151111."
+    .pixels ".11115111111111."
+    .pixels ".11111111111111."
+    .pixels ".11111151111111."
+    .pixels ".11111111117111."
+    .pixels ".111f1111111111."
+    .pixels ".11111111111111."
+    .pixels ".11111115111111."
+    .pixels ".11111111111111."
+    .pixels ".1111111111f111."
+    .pixels ".11111111111111."
+    .pixels "..111111111111.."
+    .pixels "................"
+}

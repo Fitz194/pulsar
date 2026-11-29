@@ -1,17 +1,22 @@
 # Pulsar D · Maia
 
-**A 1:32 scale model of a 2005 dual-core processor, built in Rust, and the games
-console it powers.**
+**A 1:32 scale model of a 2005 dual-core processor, built in Rust, the games
+console it powers, and a desktop operating system written in its own language.**
 
 **Pulsar D** is a software chip inspired by the Intel Pentium D, the first mainstream
 dual-core desktop processor (May 2005). Two 64-bit cores share a front-side bus, each
 with its own L1 and 1 MiB L2 caches. It has interrupts and packed SIMD maths, and it
 even throttles itself when it gets too hot.
 
-**Maia** is the games system built around it: a Pulsar D plus a video chip with a
-blitter and hardware sprites, a four-voice sound chip and two gamepads. It has two
-games so far, both written entirely in Pulsar assembly: **Pong**, and a space shooter,
-**Aethori: The Varek Assault**.
+**Maia** is the system built around it: a Pulsar D plus a video chip with a blitter
+and hardware sprites, a four-voice sound chip, two gamepads, a mouse, a keyboard and
+a disk. It has two games, both written entirely in Pulsar assembly: **Pong**, and a
+space shooter, **Aethori: The Varek Assault**.
+
+**MaiaOS** is a simple desktop for it, with windows, icons and seven apps, written in
+**Pleione**, a small compiled language made for the Pulsar D.
+
+![MaiaOS running Life on core 1, the Monitor and the Terminal](docs/maiaos.png)
 
 ```
   ┌───────────────────────── Maia ─────────────────────────────┐
@@ -23,8 +28,9 @@ games so far, both written entirely in Pulsar assembly: **Pong**, and a space sh
   │  │  └──────┬───────┘                └──────┬───────┘   │   │
   │  └═════════╧══════ front-side bus ═════════╧═══════════┘   │
   │      │            │              │           │             │
-  │  512 MiB RAM   video chip    sound chip    input           │
-  │            640×360, sprites   4 voices   2 gamepads        │
+  │  512 MiB RAM   video chip    sound chip    input     disk  │
+  │            640×360, sprites   4 voices   gamepads,  4 MiB  │
+  │                                          mouse, keyboard   │
   └────────────────────────────────────────────────────────────┘
 ```
 
@@ -52,6 +58,22 @@ cd pulsar
 ```
 
 (No ALSA? Add `--no-default-features` after `-p maia` to build without sound.)
+
+## Use MaiaOS
+
+```sh
+cargo run --release -p maia -- maiaos
+```
+
+Double-click an icon to open an app, drag windows by their title bars and close them
+with the box in the corner. Notes, Paint and the Terminal save to the Maia disk
+(`maia-disk.img`), so your work is still there next time. Open **Life** and then
+**Monitor** to watch the second core go to work. More in
+**[maiaos/README.md](maiaos/README.md)**.
+
+`maiaos/` is a directory of Pleione source files: `maia` compiles it to Pulsar
+assembly, assembles it and boots it in one go. The language is described in
+**[PLEIONE.md](PLEIONE.md)**.
 
 ## Play Aethori: The Varek Assault
 
@@ -181,6 +203,9 @@ The `dis` mode shows the whole assembled program.
 
 ## Writing programs
 
+Programs can be written in Pleione ([PLEIONE.md](PLEIONE.md)) or straight in Pulsar
+assembly:
+
 ```asm
 .equ CONSOLE, 0xF0000000     ; named constant
 
@@ -225,9 +250,12 @@ crates/
                     bus, video, sound, thermal model, machine, disassembler
   pulsar-asm/       the assembler, plus tests that run every example (and play Pong)
   pulsar-debugger/  command-line runner and step-through debugger
-  maia/             the console: window, keyboard, sound, headless mode
+  maia/             the console: window, keyboard, mouse, sound, disk, headless mode
+  pleione/          the Pleione compiler (plc), plus tests that boot and use MaiaOS
+maiaos/             MaiaOS, written in Pleione
 examples/           Pulsar assembly programs
 SPEC.md             the architecture specification
+PLEIONE.md          the Pleione language
 ```
 
 ## Testing
@@ -242,3 +270,7 @@ that a good player can beat the computer and that two-player mode works. For the
 shooter, a pilot lines up under the Varek and dodges their plasma; the tests check how
 far it gets, and that with infinite lives the whole campaign, heavy included, can be
 won.
+
+The Pleione tests compile small programs and check what they print, then boot MaiaOS
+and use it with a scripted mouse and keyboard: opening apps, typing in the Terminal
+and Notes, dragging windows, and checking what's saved on the disk.

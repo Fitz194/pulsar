@@ -1,0 +1,32 @@
+// About MaiaOS.
+
+fn about_draw(x: int, y: int, w: int, h: int) {
+    // A little night sky with the seven sisters.
+    fill(x + 6, y + 6, 72, h - 12, C_SKY + 2);
+    for (var i: int = 0; i < 12; i += 1) {
+        fill(x + 10 + (i * 37) % 64, y + 10 + (i * 53) % (h - 20), 1, 1, C_STAR_DIM);
+    }
+    big_star(x + 44, y + 50, C_STAR);
+    star(x + 60, y + 58, C_STAR);
+    star(x + 28, y + 42, C_STAR_BLUE);
+    big_star(x + 36, y + 26, C_STAR_BLUE);
+    star(x + 40, y + 74, C_STAR);
+    star(x + 20, y + 22, C_STAR_BLUE);
+    star(x + 62, y + 40, C_STAR_BLUE);
+
+    var tx: int = x + 88;
+    text_scaled(tx, y + 8, "MAIAOS", C_TITLE, 3);
+    text(tx, y + 30, "VERSION 1.0", C_DIM);
+    text(tx, y + 44, "A SIMPLE DESKTOP FOR THE PULSAR D,", C_INK);
+    text(tx, y + 52, "THE 1:32 SCALE PENTIUM D.", C_INK);
+    text(tx, y + 66, "WRITTEN IN PLEIONE, COMPILED", C_INK);
+    text(tx, y + 74, "TO PULSAR ASSEMBLY.", C_INK);
+    text(tx, y + 88, "MAIA IS ONE OF THE SEVEN PLEIADES;", C_DIM);
+    text(tx, y + 96, "PLEIONE IS THEIR MOTHER.", C_DIM);
+    sb_clear();
+    sb_int(cpuid(3));
+    sb_str(" CORES @ ");
+    sb_int(cpuid(4) / 1000000);
+    sb_str(" MHZ");
+    text(tx, y + h - 12, sb_get(), C_TITLE);
+}
