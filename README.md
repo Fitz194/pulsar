@@ -14,7 +14,9 @@ a disk. It has two games, both written entirely in Pulsar assembly: **Pong**, an
 space shooter, **Aethori: The Varek Assault**.
 
 **MaiaOS** is a simple desktop for it, with windows, icons and seven apps, written in
-**Pleione**, a small compiled language made for the Pulsar D.
+**Pleione**, a small compiled language made for the Pulsar D. It runs the games as
+protected programs in the chip's user mode, so a program that crashes or misbehaves
+is stopped and MaiaOS carries on.
 
 ![MaiaOS running Life on core 1, the Monitor and the Terminal](docs/maiaos.png)
 
@@ -67,7 +69,9 @@ cargo run --release -p maia -- maiaos
 
 Double-click an icon to open an app, drag windows by their title bars and close them
 with the box in the corner. Notes, Paint and the Terminal save to the Maia disk
-(`maia-disk.img`), so your work is still there next time. Open **Life** and then
+(`maia-disk.img`), so your work is still there next time. **Pong** and **Aethori**
+are in the second column: double-click to play, and press **Esc** to come back to
+the desktop. **Crash Test** shows what happens when a program misbehaves. Open **Life** and then
 **Monitor** to watch the second core go to work. More in
 **[maiaos/README.md](maiaos/README.md)**.
 
@@ -168,6 +172,7 @@ These run in the terminal with the debugger (below):
 | [`interrupts.s`](examples/interrupts.s) | A timer interrupt every 10 ms, with a handler and `iret` |
 | [`pong.s`](examples/pong.s) | Pong (run it with Maia) |
 | [`shooter.s`](examples/shooter.s) | Aethori: The Varek Assault (run it with Maia) |
+| [`crashtest.s`](examples/crashtest.s) | A program that misbehaves on purpose, to show MaiaOS stopping it (harmless on its own) |
 
 ## The debugger
 
@@ -273,4 +278,6 @@ won.
 
 The Pleione tests compile small programs and check what they print, then boot MaiaOS
 and use it with a scripted mouse and keyboard: opening apps, typing in the Terminal
-and Notes, dragging windows, and checking what's saved on the disk.
+and Notes, dragging windows, playing both games, crashing things on purpose, and
+checking what's saved on the disk. The protection tests run tiny kernels in
+assembly that put a program in user mode and catch what it does wrong.

@@ -104,6 +104,7 @@ fn life_render() {
 }
 
 fn core1_main() {
+    csr_write(CSR_TVEC, &trap1_entry as int);
     while (true) {
         var t: int = rdcyc();
         csr_write(CSR_IMASK, IRQ_VBLANK);

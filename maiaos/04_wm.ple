@@ -16,7 +16,9 @@ const APP_FILES = 3;
 const APP_MONITOR = 4;
 const APP_LIFE = 5;
 const APP_ABOUT = 6;
-const APP_COUNT = 7;
+const APP_COUNT = 7;             // the apps with desktop icons
+const APP_ALERT = 7;             // the alert box
+const PROG_ICON = 10;            // desktop icons from 10 up are programs
 
 // Mouse events sent to apps.
 const M_DOWN = 1;
@@ -60,6 +62,7 @@ var drag_win: int = -1;          // window being dragged by its title bar
 var drag_dx: int;
 var drag_dy: int;
 var mouse_win: int = -1;         // window that got the button press
+var cur_app: int = -1;           // the app whose code is running (for crash reports)
 
 // Desktop icons.
 var sel_icon: int = -1;
@@ -152,15 +155,24 @@ fn open_app(app: int) {
     dirty = 1;
     tone(2, 660, 50, WAVE_TRIANGLE, 40);
     if (a.open != null) {
+        cur_app = app;
         a.open();
+        cur_app = -1;
     }
 }
 
 fn close_win(i: int) {
     var a: *App = &apps[wins[i].app];
     if (a.close != null) {
+        cur_app = wins[i].app;
         a.close();
+        cur_app = -1;
     }
+    remove_win(i);
+}
+
+// Takes a window off the screen without asking its app.
+fn remove_win(i: int) {
     for (var k: int = i; k < nwin - 1; k += 1) {
         win_copy(&wins[k], &wins[k + 1]);
     }
@@ -231,7 +243,9 @@ fn draw_window(i: int) {
     var ch: int = w.h - TITLE_H - 1;
     fill(cx, cy, cw, ch, C_PAPER);
     clip(max(cx, 0), max(cy, 0), cx + cw, cy + ch);
+    cur_app = w.app;
     a.draw(cx, cy, cw, ch);
+    cur_app = -1;
     noclip();
 }
 
@@ -269,24 +283,29 @@ fn draw_desktop() {
     star(600, 254, C_STAR_BLUE);
     text(530, 238, "MAIA", C_STAR_DIM);
 
-    // Icons down the left.
+    // The apps down the left, and the programs on the disk beside them.
     for (var i: int = 0; i < APP_COUNT; i += 1) {
-        var ix: int = 18;
-        var iy: int = MENU_H + 10 + i * 48;
-        if (i == sel_icon) {
-            fill(ix - 2, iy - 2, ICON_SIZE + 4, ICON_SIZE + 4, C_SELECT);
-        }
-        draw_icon(i, ix, iy);
-        var name: *byte = apps[i].name;
-        var tw: int = text_width(name);
-        var lx: int = ix + (ICON_SIZE - tw) / 2;
-        if (i == sel_icon) {
-            fill(lx - 2, iy + ICON_SIZE + 2, tw + 4, 9, C_ACCENT);
-            text(lx, iy + ICON_SIZE + 4, name, C_INK);
-        } else {
-            fill(lx - 2, iy + ICON_SIZE + 2, tw + 4, 9, C_SKY + 1);
-            text(lx, iy + ICON_SIZE + 4, name, C_WHITE);
-        }
+        desktop_icon(18, MENU_H + 10 + i * 48, &icons[i * 1024], apps[i].name, i == sel_icon);
+    }
+    refresh_programs();
+    for (var k: int = 0; k < prog_count; k += 1) {
+        desktop_icon(72, MENU_H + 10 + k * 48, &prog_icons[k * 1024], prog_title(k), PROG_ICON + k == sel_icon);
+    }
+}
+
+fn desktop_icon(ix: int, iy: int, art: *byte, name: *byte, selected: int) {
+    if (selected) {
+        fill(ix - 2, iy - 2, ICON_SIZE + 4, ICON_SIZE + 4, C_SELECT);
+    }
+    copy(ix, iy, ICON_SIZE, ICON_SIZE, art, ICON_SIZE, false);
+    var tw: int = text_width(name);
+    var lx: int = ix + (ICON_SIZE - tw) / 2;
+    if (selected) {
+        fill(lx - 2, iy + ICON_SIZE + 2, tw + 4, 9, C_ACCENT);
+        text(lx, iy + ICON_SIZE + 4, name, C_INK);
+    } else {
+        fill(lx - 2, iy + ICON_SIZE + 2, tw + 4, 9, C_SKY + 1);
+        text(lx, iy + ICON_SIZE + 4, name, C_WHITE);
     }
 }
 
@@ -296,7 +315,21 @@ fn icon_at(x: int, y: int) -> int {
             return i;
         }
     }
+    for (var k: int = 0; k < prog_count; k += 1) {
+        if (inside(x, y, 64, MENU_H + 8 + k * 48, 48, 46)) {
+            return PROG_ICON + k;
+        }
+    }
     return -1;
+}
+
+fn open_icon(ic: int) {
+    if (ic >= PROG_ICON) {
+        sel_icon = -1;
+        run_program(&fs_dir[prog_files[ic - PROG_ICON]].name[0]);
+    } else {
+        open_app(ic);
+    }
 }
 
 fn draw_menu_bar() {
@@ -347,7 +380,9 @@ fn send_mouse(i: int, event: int) {
     var w: *Win = &wins[i];
     var a: *App = &apps[w.app];
     if (a.mouse != null) {
+        cur_app = w.app;
         a.mouse(mouse_x - (w.x + 1), mouse_y - (w.y + TITLE_H), event);
+        cur_app = -1;
         dirty = 1;
     }
 }
@@ -381,7 +416,8 @@ fn mouse_pressed() {
     if (ic >= 0) {
         // A second click on the same icon soon after opens it.
         if (ic == sel_icon && frame_count - click_frame < 30) {
-            open_app(ic);
+            open_icon(ic);
+            ic = sel_icon;
         } else {
             click_sound();
         }
@@ -436,7 +472,9 @@ fn read_input() {
         var k: int = inp[5];
         var t: int = top_app();
         if (t >= 0 && apps[t].key != null) {
+            cur_app = t;
             apps[t].key(k);
+            cur_app = -1;
             dirty = 1;
         }
     }
@@ -476,9 +514,20 @@ fn run_desktop() {
         }
         for (var i: int = 0; i < nwin; i += 1) {
             var a: *App = &apps[wins[i].app];
-            if (a.tick != null && a.tick()) {
-                dirty = 1;
+            if (a.tick != null) {
+                cur_app = wins[i].app;
+                if (a.tick()) {
+                    dirty = 1;
+                }
+                cur_app = -1;
             }
+        }
+        if (core1_crashed) {
+            core1_crashed = 0;
+            close_app(APP_LIFE);
+            sb_clear();
+            sb_crash_reason();
+            show_alert("CORE 1 STOPPED", "LIFE CRASHED ON CORE 1 AND WAS CLOSED.", sb_get(), "MAIAOS KEPT RUNNING.");
         }
         // The menu bar clock changes once a second.
         var now: int = rtc();
@@ -491,4 +540,49 @@ fn run_desktop() {
             redraw();
         }
     }
+}
+
+// MaiaOS's own code crashed. kernel_recover() brings us here on a fresh
+// stack: close the app that crashed and carry on.
+fn desktop_recovered() {
+    log("MaiaOS: recovered from a crash\n");
+    var app: int = cur_app;
+    cur_app = -1;
+    drag_win = -1;
+    mouse_win = -1;
+    noclip();
+    if (prog_running) {
+        prog_running = 0;
+        poke(TIMER_INTERVAL, 0);
+        csr_write(CSR_KIMASK, 0);
+        core1_resume_maiaos();
+        restore_desktop_hardware();
+    }
+    var name: *byte = "MAIAOS";
+    if (app >= 0) {
+        name = apps[app].name;
+        var i: int = win_of_app(app);
+        if (i >= 0) {
+            remove_win(i);
+        }
+    }
+    sb_clear();
+    sb_str(name);
+    if (app >= 0) {
+        sb_str(" CRASHED AND WAS CLOSED.");
+    } else {
+        sb_str(" HAD AN ERROR.");
+    }
+    var l1: [64]byte;
+    strncpy(&l1[0], sb_get(), 64);
+    sb_clear();
+    sb_crash_reason();
+    var l2: [64]byte;
+    strncpy(&l2[0], sb_get(), 64);
+    sb_clear();
+    sb_crash_where();
+    sb_str(". MAIAOS KEPT RUNNING.");
+    show_alert("APP CRASHED", &l1[0], &l2[0], sb_get());
+    dirty = 1;
+    run_desktop();
 }

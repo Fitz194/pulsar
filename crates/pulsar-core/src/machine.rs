@@ -134,7 +134,7 @@ impl Machine {
         if self.bus.timer_interval > 0 {
             sources |= irq::TIMER;
         }
-        (self.bus.pending[c.id as usize] | sources) & c.imask != 0
+        (self.bus.pending[c.id as usize] | sources) & c.wake_mask() != 0
     }
 
     /// Kept for older callers: same as [`Machine::is_alive`].
@@ -149,7 +149,7 @@ impl Machine {
 
     fn any_wakeable(&self) -> bool {
         self.cores.iter().any(|c| {
-            c.state == CoreState::Waiting && self.bus.pending[c.id as usize] & c.imask != 0
+            c.state == CoreState::Waiting && self.bus.pending[c.id as usize] & c.wake_mask() != 0
         })
     }
 
@@ -203,10 +203,9 @@ impl Machine {
         } else {
             for i in 0..NUM_CORES {
                 self.cores[i].step(&mut self.bus);
+                // CORE1_START (re)starts core 1 in kernel mode, whatever it was doing.
                 if let Some(pc) = self.bus.core1_start.take() {
-                    if self.cores[1].state == CoreState::Parked {
-                        self.cores[1].wake(pc);
-                    }
+                    self.cores[1].restart(pc);
                 }
             }
         }

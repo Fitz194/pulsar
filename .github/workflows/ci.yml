@@ -46,6 +46,12 @@ jobs:
           cargo run --release -q -p maia -- maiaos --headless --frames 1200 --disk ci-disk.img \
             --input "60:click:34,278,66:click:34,278,80:click:34,134,86:click:34,134,100:type:cpu,105:key:enter,110:type:ls,115:key:enter,140:click:34,230,146:click:34,230" \
             --screenshot maiaos.png --screenshots 40,300
+      - name: Play Aethori and run Crash Test from MaiaOS
+        run: |
+          cargo run --release -q -p maia -- maiaos --headless --frames 1300 --disk ci-disk2.img \
+            --input "60:click:88,86,66:click:88,86,180:1,190-1000:space,1000:key:escape,1020:click:88,134,1026:click:88,134" \
+            --screenshot maiaos-programs.png --screenshots 900 | tee programs.log
+          grep -q "the program crashed and was stopped" programs.log
       - name: Compile MaiaOS with plc
         run: cargo run --release -q -p pleione -- maiaos -o maiaos.s && wc -l maiaos.s
       - uses: actions/upload-artifact@v4

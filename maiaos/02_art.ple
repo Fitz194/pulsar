@@ -11,23 +11,27 @@ const ICON_SIZE = 32;
 
 extern var art_cursor: [256]byte;
 extern var art_icons: [1792]byte;   // 7 icons of 16x16
+extern var art_programs: [1024]byte; // Pong, Aethori, Crash Test, any other program
 
 // The doubled icons, recoloured into palette 64+.
 var icons: [7168]byte;               // 7 icons of 32x32
 
+// Doubles 16x16 art to 32x32, moving its colours into palette 64+.
+fn scale_icon(src: *byte, dst: *byte) {
+    for (var y: int = 0; y < 32; y += 1) {
+        for (var x: int = 0; x < 32; x += 1) {
+            var p: int = src[(y >> 1) * 16 + (x >> 1)] & 15;
+            if (p != 0) {
+                p += C_ICONS;
+            }
+            dst[y * 32 + x] = p;
+        }
+    }
+}
+
 fn build_icons() {
     for (var i: int = 0; i < ICON_COUNT; i += 1) {
-        var src: *byte = &art_icons[i * 256];
-        var dst: *byte = &icons[i * 1024];
-        for (var y: int = 0; y < 32; y += 1) {
-            for (var x: int = 0; x < 32; x += 1) {
-                var p: int = src[(y >> 1) * 16 + (x >> 1)];
-                if (p != 0) {
-                    p += C_ICONS;
-                }
-                dst[y * 32 + x] = p;
-            }
-        }
+        scale_icon(&art_icons[i * 256], &icons[i * 1024]);
     }
 }
 
@@ -174,5 +178,75 @@ art_icons:
     .pixels ".1111111111f111."
     .pixels ".11111111111111."
     .pixels "..111111111111.."
+    .pixels "................"
+
+art_programs:
+; Pong: two paddles, a net and the ball
+    .pixels "................"
+    .pixels ".33333333333333."
+    .pixels ".31111114111113."
+    .pixels ".31511111111113."
+    .pixels ".31511114111113."
+    .pixels ".31511911111113."
+    .pixels ".31511114111513."
+    .pixels ".31511111111513."
+    .pixels ".31111114111513."
+    .pixels ".31111111111513."
+    .pixels ".31111114111513."
+    .pixels ".31111111111113."
+    .pixels ".31111114111113."
+    .pixels ".31111111111113."
+    .pixels ".33333333333333."
+    .pixels "................"
+; Aethori: a starfighter
+    .pixels "................"
+    .pixels ".......66......."
+    .pixels "......6776......"
+    .pixels "......6776......"
+    .pixels ".....67ff76....."
+    .pixels ".....67ff76....."
+    .pixels "....66777766...."
+    .pixels "...6667777666..."
+    .pixels "..66.677776.66.."
+    .pixels ".66..677776..66."
+    .pixels ".6...667766...6."
+    .pixels ".....66..66....."
+    .pixels ".....a8..8a....."
+    .pixels "......a..a......"
+    .pixels "................"
+    .pixels "................"
+; Crash Test: a bomb
+    .pixels "...........9...."
+    .pixels "..........9a9..."
+    .pixels "...........a...."
+    .pixels "..........2....."
+    .pixels ".........2......"
+    .pixels "......1112......"
+    .pixels ".....111111....."
+    .pixels "....11111111...."
+    .pixels "...1111111111..."
+    .pixels "...1131111111..."
+    .pixels "...1311111111..."
+    .pixels "...1111111111..."
+    .pixels "....11111111...."
+    .pixels ".....111111....."
+    .pixels "................"
+    .pixels "................"
+; Any other program: a window
+    .pixels "................"
+    .pixels ".11111111111111."
+    .pixels ".16666666666661."
+    .pixels ".11111111111111."
+    .pixels ".15555555555551."
+    .pixels ".15333333355551."
+    .pixels ".15555555555551."
+    .pixels ".15333355555551."
+    .pixels ".15555555555551."
+    .pixels ".15333333335551."
+    .pixels ".15555555555551."
+    .pixels ".15555555555551."
+    .pixels ".11111111111111."
+    .pixels "................"
+    .pixels "................"
     .pixels "................"
 }

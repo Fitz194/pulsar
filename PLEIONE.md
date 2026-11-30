@@ -148,10 +148,25 @@ cursor:
 
 Compiled code only uses registers r1–r5 and r13–r15, so `asm` may use r6–r12 freely.
 
-### Two cores
+### Two cores and the stacks
 
 If the program has `fn core1_main()`, core 1 starts there at boot (with its own
 stack), while core 0 runs `main`. MaiaOS's Game of Life runs this way.
+
+Core 0's stack starts at `0x00F0_0000` and core 1's at `0x00E0_0000`. A program
+can move them by defining `const STACK_TOP = ...;` and `const CORE1_STACK_TOP = ...;`
+(MaiaOS keeps its stacks low, so programs can have the memory above).
+
+### Embedding programs
+
+```c
+embed pong = "../examples/pong.s" at 0x400000;
+```
+
+assembles another program, here Pong, to run at the given address and puts it
+in the program as the byte array `pong`: its size (8 bytes) followed by its machine
+code. The file name is relative to the `.ple` file. MaiaOS uses this to carry Pong
+and Aethori, which it installs on the disk as programs.
 
 ## How the compiler works
 

@@ -26,19 +26,22 @@ fn boot_screen() {
 }
 
 fn main() {
-    log("MaiaOS 1.0 starting on the Pulsar D\n");
+    log("MaiaOS 2.0 starting on the Pulsar D\n");
+    kernel_init();
     init_palette();
     build_icons();
     init_sky();
     fs_init();
+    install_programs();
 
     def_app(APP_NOTES, "NOTES", 336, 124, 296, 230, notes_open, notes_close, notes_draw, notes_key, notes_mouse, notes_tick);
-    def_app(APP_PAINT, "PAINT", 120, 60, 234, 162, paint_open, paint_close, paint_draw, null, paint_mouse, paint_tick);
+    def_app(APP_PAINT, "PAINT", 130, 60, 234, 162, paint_open, paint_close, paint_draw, null, paint_mouse, paint_tick);
     def_app(APP_TERMINAL, "TERMINAL", 336, 18, 304, 186, terminal_open, null, terminal_draw, terminal_key, null, terminal_tick);
     def_app(APP_FILES, "FILES", 420, 40, 200, 214, null, null, files_draw, null, files_mouse, null);
-    def_app(APP_MONITOR, "MONITOR", 78, 18, 252, 145, null, null, monitor_draw, null, null, monitor_tick);
-    def_app(APP_LIFE, "LIFE", 78, 160, 266, 199, life_open_win, life_close_win, life_draw, null, life_mouse, life_tick);
+    def_app(APP_MONITOR, "MONITOR", 118, 18, 252, 145, null, null, monitor_draw, null, null, monitor_tick);
+    def_app(APP_LIFE, "LIFE", 118, 160, 266, 199, life_open_win, life_close_win, life_draw, null, life_mouse, life_tick);
     def_app(APP_ABOUT, "ABOUT", 190, 110, 260, 134, null, null, about_draw, null, null, null);
+    def_app(APP_ALERT, "ALERT", 166, 130, 308, 79, null, null, alert_draw, alert_key, alert_mouse, null);
 
     boot_screen();
     init_pointer();

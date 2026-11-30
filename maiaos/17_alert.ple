@@ -1,0 +1,43 @@
+// The alert box: says what went wrong when a program or app crashes.
+
+var al_title: [24]byte;
+var al_lines: [192]byte;         // three lines of 64 bytes
+
+fn show_alert(title: *byte, l1: *byte, l2: *byte, l3: *byte) {
+    strncpy(&al_title[0], title, 24);
+    strncpy(&al_lines[0], l1, 64);
+    strncpy(&al_lines[64], l2, 64);
+    strncpy(&al_lines[128], l3, 64);
+    apps[APP_ALERT].name = &al_title[0];
+    open_app(APP_ALERT);
+    raise(win_of_app(APP_ALERT));
+    tone(1, 196, 70, WAVE_SQUARE, 250);
+    dirty = 1;
+}
+
+fn alert_key(k: int) {
+    if (k == K_ENTER || k == K_ESCAPE) {
+        close_app(APP_ALERT);
+    }
+}
+
+fn alert_mouse(x: int, y: int, event: int) {
+    if (event == M_DOWN && inside(x, y, 268, 50, 32, 11)) {
+        close_app(APP_ALERT);
+    }
+}
+
+fn alert_draw(x: int, y: int, w: int, h: int) {
+    // A bomb, as on the classic Macs.
+    fill(x + 14, y + 18, 18, 18, C_INK);
+    fill(x + 12, y + 22, 22, 10, C_INK);
+    fill(x + 18, y + 16, 10, 22, C_INK);
+    fill(x + 17, y + 22, 3, 3, C_DIM);
+    fill(x + 27, y + 12, 3, 5, C_DIM);
+    fill(x + 30, y + 9, 2, 3, C_WARN);
+    fill(x + 32, y + 7, 2, 2, C_HOT);
+    for (var i: int = 0; i < 3; i += 1) {
+        text(x + 46, y + 10 + i * 10, &al_lines[i * 64], C_INK);
+    }
+    button(x + 268, y + 50, 32, "OK", true);
+}

@@ -1,0 +1,434 @@
+// The kernel: traps, user mode and memory protection.
+//
+// Programs (.APP files, like Pong and Aethori) run in the chip's user mode.
+// They can only touch their own memory, the screen and the video, sound,
+// input and thermal registers: not MaiaOS, not the disk. Anything else they
+// try traps to the kernel, which stops the program and says why, and MaiaOS
+// carries on.
+//
+// Memory map:
+//
+//   0x0000_1000   MaiaOS itself
+//   0x002C_0000   core 1's trap stack (grows down from 0x0030_0000)
+//   0x0030_0000   core 1's kernel stack (grows down from 0x0034_0000)
+//   0x0034_0000   core 0's trap stack (grows down from 0x0038_0000)
+//   0x0038_0000   core 0's kernel stack (grows down from 0x0040_0000)
+//   0x0040_0000   the program (user memory, up to 0x00F0_0000)
+//   0x0100_0000   the screen
+
+const STACK_TOP = 0x00400000;
+const CORE1_STACK_TOP = 0x00340000;
+const USER_BASE = 0x00400000;
+const USER_LIMIT = 0x00F00000;
+const USER_STACK = 0x00F00000;
+const FB = 0x01000000;
+const FB_BYTES = 230400;
+
+const CORE1_START = 0xF0000008;
+const TIMER_INTERVAL = 0xF0000010;
+
+// Control registers.
+const CSR_STATUS = 0;
+const CSR_EPC = 2;
+const CSR_CAUSE = 3;
+const CSR_TVEC = 6;
+const CSR_TVAL = 7;
+const CSR_KIMASK = 9;
+
+const ST_PU = 8;                // status: came from user mode
+const IRQ_TIMER = 2;
+
+// Trap causes.
+const TRAP_TIMER = 1;
+const TRAP_ILLEGAL = 16;
+const TRAP_MISALIGNED = 17;
+const TRAP_BUS = 18;
+const TRAP_PROTECTION = 19;
+const TRAP_PRIVILEGED = 20;
+const TRAP_SYSCALL = 21;
+
+// How a program ended.
+const EXIT_DONE = 1;            // it finished (halt, or sys exit)
+const EXIT_QUIT = 2;            // you pressed Esc
+const EXIT_CRASH = 3;           // it did something it isn't allowed to
+
+// System calls: r1 is the call, r2 the argument, the result comes back in r1.
+const SYS_EXIT = 0;
+const SYS_PUTC = 1;
+const SYS_TIME = 2;
+
+extern fn enter_user(entry: int, sp: int) -> int;
+extern fn exit_user(code: int);
+extern fn kernel_recover();
+extern var trap0_entry: int;
+extern var trap1_entry: int;
+extern var core1_idle: int;
+extern var core1_user_start: int;
+extern var __core1_start: int;
+
+var prog_running: int;
+var prog_kill: int;             // set by core 1 when the program's core 1 code crashed
+var c1_user_entry: int;         // where the program wants core 1 to start
+var core1_crashed: int;         // MaiaOS's own core 1 code crashed
+
+// The last crash, for the alert.
+var crash_cause: int;
+var crash_tval: int;
+var crash_epc: int;
+var crash_core: int;
+var crash_access: int;          // for protection faults: 1 read, 2 write
+
+fn kernel_init() {
+    csr_write(CSR_TVEC, &trap0_entry as int);
+}
+
+// The regions a program may use: its memory, the screen, and the video
+// (all but FB_BASE), sound, input and thermal registers.
+fn mpu_setup() {
+    csr_write(10, USER_BASE);
+    csr_write(11, USER_LIMIT);
+    csr_write(12, 7);                   // read, write, execute
+    csr_write(13, FB);
+    csr_write(14, FB + FB_BYTES);
+    csr_write(15, 3);                   // read, write
+    csr_write(16, VIDEO + 8);
+    csr_write(17, DISK);
+    csr_write(18, 3);
+    csr_write(19, 0);
+    csr_write(20, 0);
+    csr_write(21, 0);
+}
+
+// Core 1, called by core1_user_start just before it enters the program.
+fn core1_prepare() {
+    csr_write(CSR_TVEC, &trap1_entry as int);
+    mpu_setup();
+}
+
+fn core1_park() {
+    poke(CORE1_START, &core1_idle as int);
+}
+
+fn core1_resume_maiaos() {
+    poke(CORE1_START, &__core1_start as int);
+}
+
+fn read32(addr: int) -> int {
+    var p: *byte = addr as *byte;
+    return p[0] | p[1] << 8 | p[2] << 16 | p[3] << 24;
+}
+
+// A program touched a device it doesn't own. A few things are fine and the
+// kernel does them on its behalf; returns 1 if it did.
+fn emulate(f: *int, core: int, epc: int, addr: int) -> int {
+    var w: int = read32(epc);
+    var op: int = (w >> 24) & 255;
+    var reg: int = (w >> 20) & 15;
+    if (op >= 0x48 && op <= 0x4B) {
+        // A store: the value is in rs2.
+        var v: int = 0;
+        if (reg != 0) {
+            v = f[reg];
+        }
+        if (addr == CORE1_START && core == 0 && v >= USER_BASE && v < USER_LIMIT && (v & 3) == 0) {
+            // Start the program's code on core 1, in user mode too.
+            c1_user_entry = v;
+            poke(CORE1_START, &core1_user_start as int);
+            return 1;
+        }
+        if (addr == CONSOLE) {
+            putc(v);
+            return 1;
+        }
+        return 0;
+    }
+    if (op >= 0x40 && op <= 0x46 && addr == RTC) {
+        if (reg != 0) {
+            f[reg] = rtc();
+        }
+        return 1;
+    }
+    return 0;
+}
+
+fn program_ended(core: int, code: int) {
+    if (core == 0) {
+        exit_user(code);
+    }
+    // The program's core 1 code: if it crashed, core 0 stops the program at
+    // its next timer tick. Either way, core 1 rests.
+    if (code == EXIT_CRASH) {
+        prog_kill = code;
+    }
+    core1_park();
+    while (true) {
+    }
+}
+
+fn record_crash(core: int, cause: int, epc: int, tval: int) {
+    // Was it a load or a store? The instruction is still in memory.
+    crash_access = 0;
+    if (cause == TRAP_PROTECTION && tval != epc) {
+        var op: int = (read32(epc) >> 24) & 255;
+        if (op >= 0x48 && op <= 0x4C) {
+            crash_access = 2;
+        } else {
+            crash_access = 1;
+        }
+    }
+    crash_core = core;
+    crash_cause = cause;
+    crash_epc = epc;
+    crash_tval = tval;
+}
+
+// Called (on the trap stack) by trap0_entry and trap1_entry. `f` holds the
+// interrupted registers: f[1] is r1 ... f[15] is lr. Returning resumes the
+// interrupted code with them.
+fn trap_handler(f: *int, core: int) {
+    var cause: int = csr_read(CSR_CAUSE);
+    var epc: int = csr_read(CSR_EPC);
+    var tval: int = csr_read(CSR_TVAL);
+
+    if ((csr_read(CSR_STATUS) & ST_PU) == 0) {
+        // MaiaOS itself went wrong (a bug in an app, say).
+        record_crash(core, cause, epc, tval);
+        if (core == 1) {
+            core1_crashed = 1;
+            core1_park();
+            while (true) {
+            }
+        }
+        kernel_recover();
+    }
+
+    if (cause == TRAP_TIMER) {
+        // ~20 times a second: is it time to stop the program?
+        csr_write(CSR_IPEND, IRQ_TIMER);
+        if (core == 0) {
+            if (prog_kill != 0) {
+                exit_user(prog_kill);
+            }
+            var inp: *int = INPUT as *int;
+            while (inp[6] > 0) {
+                if (inp[5] == K_ESCAPE) {
+                    exit_user(EXIT_QUIT);
+                }
+            }
+        }
+        return;
+    }
+    if (cause == TRAP_SYSCALL) {
+        var call: int = f[1];
+        if (call == SYS_EXIT) {
+            program_ended(core, EXIT_DONE);
+        } else if (call == SYS_PUTC) {
+            putc(f[2]);
+        } else if (call == SYS_TIME) {
+            f[1] = rtc();
+        } else {
+            f[1] = -1;
+        }
+        return;
+    }
+    if (cause == TRAP_PROTECTION && emulate(f, core, epc, tval)) {
+        csr_write(CSR_EPC, epc + 4);
+        return;
+    }
+    if (cause == TRAP_PRIVILEGED && tval == 0) {
+        // `halt`: the program has finished.
+        program_ended(core, EXIT_DONE);
+    }
+    record_crash(core, cause, epc, tval);
+    program_ended(core, EXIT_CRASH);
+}
+
+// ---- describing a crash -------------------------------------------------------
+
+fn sb_addr(a: int) {
+    sb_hex(a, 8);
+}
+
+// "PROTECTION FAULT: WROTE TO MAIAOS'S MEMORY AT 00001000"
+fn sb_crash_reason() {
+    var a: int = crash_tval;
+    if (crash_cause == TRAP_PROTECTION) {
+        if (a == crash_epc) {
+            sb_str("JUMPED OUTSIDE ITS MEMORY, TO ");
+        } else {
+            if (crash_access == 2) {
+                sb_str("TRIED TO WRITE TO ");
+            } else {
+                sb_str("TRIED TO READ ");
+            }
+            if (a >= DISK && a < DISK + 0x1000) {
+                sb_str("THE DISK");
+            } else if (a >= 0xF0000000) {
+                sb_str("A SYSTEM REGISTER");
+            } else if (a < USER_BASE) {
+                sb_str("MAIAOS'S MEMORY");
+            } else {
+                sb_str("MEMORY THAT ISN'T ITS OWN");
+            }
+            sb_str(" AT ");
+        }
+        sb_addr(a);
+    } else if (crash_cause == TRAP_MISALIGNED) {
+        sb_str("MISALIGNED ACCESS TO ");
+        sb_addr(a);
+    } else if (crash_cause == TRAP_BUS) {
+        sb_str("NOTHING THERE: ADDRESS ");
+        sb_addr(a);
+    } else if (crash_cause == TRAP_ILLEGAL) {
+        sb_str("ILLEGAL INSTRUCTION ");
+        sb_addr(a);
+    } else if (crash_cause == TRAP_PRIVILEGED) {
+        sb_str("USED A KERNEL-ONLY INSTRUCTION");
+    } else {
+        sb_str("TRAP ");
+        sb_int(crash_cause);
+    }
+}
+
+fn sb_crash_where() {
+    sb_str("AT ");
+    sb_addr(crash_epc);
+    sb_str(" ON CORE ");
+    sb_int(crash_core);
+}
+
+asm {
+; ---- trap entry ---------------------------------------------------------------
+; Save every register on this core's trap stack, call trap_handler(frame,
+; core), then restore them (perhaps changed) and return to the interrupted
+; code. The frame is 16 slots: slot k holds register k (slot 14 is the
+; interrupted sp).
+trap0_entry:
+    csrw scratch, sp
+    li   sp, 0x00380000
+    addi sp, sp, -128
+    sd   r1, [sp + 8]
+    li   r1, 0
+    j    trap_save
+trap1_entry:
+    csrw scratch, sp
+    li   sp, 0x00300000
+    addi sp, sp, -128
+    sd   r1, [sp + 8]
+    li   r1, 1
+trap_save:
+    sd   r2, [sp + 16]
+    sd   r3, [sp + 24]
+    sd   r4, [sp + 32]
+    sd   r5, [sp + 40]
+    sd   r6, [sp + 48]
+    sd   r7, [sp + 56]
+    sd   r8, [sp + 64]
+    sd   r9, [sp + 72]
+    sd   r10, [sp + 80]
+    sd   r11, [sp + 88]
+    sd   r12, [sp + 96]
+    sd   r13, [sp + 104]
+    sd   r15, [sp + 120]
+    csrr r2, scratch
+    sd   r2, [sp + 112]
+    mov  r2, sp
+    push r2                     ; trap_handler(frame, core)
+    push r1
+    li   r13, 0
+    call fn_trap_handler
+    addi sp, sp, 16
+    ld   r15, [sp + 120]
+    ld   r13, [sp + 104]
+    ld   r12, [sp + 96]
+    ld   r11, [sp + 88]
+    ld   r10, [sp + 80]
+    ld   r9, [sp + 72]
+    ld   r8, [sp + 64]
+    ld   r7, [sp + 56]
+    ld   r6, [sp + 48]
+    ld   r5, [sp + 40]
+    ld   r4, [sp + 32]
+    ld   r3, [sp + 24]
+    ld   r2, [sp + 16]
+    ld   r1, [sp + 8]
+    ld   sp, [sp + 112]
+    iret
+
+; ---- entering and leaving user mode ---------------------------------------------
+; enter_user(entry, sp) runs a program in user mode. It "returns" when the
+; kernel calls exit_user(code), with that code.
+enter_user:
+    la   r6, k_saved
+    sd   sp, [r6]
+    sd   r13, [r6 + 8]
+    sd   lr, [r6 + 16]
+    ld   r7, [sp + 8]
+    csrw epc, r7
+    ld   r8, [sp]
+    li   r9, 8                  ; PU: iret goes to user mode, interrupts off
+    csrw status, r9
+    li   r1, 0
+    li   r2, 0
+    li   r3, 0
+    li   r4, 0
+    li   r5, 0
+    li   r6, 0
+    li   r7, 0
+    li   r9, 0
+    li   r10, 0
+    li   r11, 0
+    li   r12, 0
+    li   r13, 0
+    li   lr, 0
+    mov  sp, r8
+    li   r8, 0
+    iret
+
+exit_user:
+    ld   r1, [sp]
+    csrw status, r0             ; kernel mode, out of the trap
+    la   r6, k_saved
+    ld   sp, [r6]
+    ld   r13, [r6 + 8]
+    ld   lr, [r6 + 16]
+    ret
+
+; MaiaOS crashed: start the desktop again on a fresh stack.
+kernel_recover:
+    csrw status, r0
+    li   sp, 0x00400000
+    li   r13, 0
+    call fn_desktop_recovered
+    halt
+
+; Core 1 rests here while a program runs that doesn't use it.
+core1_idle:
+    csrw imask, r0
+    wfi
+    j    core1_idle
+
+; Core 1 starts the program's core 1 code, in user mode.
+core1_user_start:
+    li   sp, 0x00340000
+    li   r13, 0
+    call fn_core1_prepare
+    la   r6, g_c1_user_entry
+    ld   r7, [r6]
+    csrw epc, r7
+    li   r9, 8
+    csrw status, r9
+    li   r1, 0
+    li   r2, 0
+    li   r6, 0
+    li   r7, 0
+    li   r9, 0
+    li   r13, 0
+    li   lr, 0
+    li   sp, 0x00E00000
+    iret
+
+.align 8
+k_saved:
+    .dword 0, 0, 0
+}

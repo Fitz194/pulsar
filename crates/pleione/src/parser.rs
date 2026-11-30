@@ -199,6 +199,23 @@ impl<'a> Parser<'a> {
             }
             return self.err("expected `var` or `fn` after `extern`");
         }
+        if self.eat_word("embed") {
+            let name = self.ident()?;
+            self.expect("=")?;
+            let path = match self.peek().clone() {
+                Tok::Str(bytes) => {
+                    self.next();
+                    String::from_utf8_lossy(&bytes).into_owned()
+                }
+                _ => return self.err("expected the program's file name, like \"pong.s\""),
+            };
+            if !self.eat_word("at") {
+                return self.err("expected `at` and the address the program runs at");
+            }
+            let addr = self.expr()?;
+            self.expect(";")?;
+            return Ok(Item::Embed(name, path, addr, line));
+        }
         if self.eat_word("fn") {
             let name = self.ident()?;
             let (params, ret) = self.signature()?;
@@ -207,7 +224,7 @@ impl<'a> Parser<'a> {
         }
         let found = describe(self.peek());
         self.err(format!(
-            "expected `fn`, `var`, `const`, `struct`, `extern` or `asm`, found {found}"
+            "expected `fn`, `var`, `const`, `struct`, `extern`, `embed` or `asm`, found {found}"
         ))
     }
 
@@ -538,6 +555,7 @@ fn is_keyword(w: &str) -> bool {
             | "as"
             | "sizeof"
             | "extern"
+            | "embed"
             | "asm"
             | "int"
             | "byte"

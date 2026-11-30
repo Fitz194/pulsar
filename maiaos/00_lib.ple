@@ -1,4 +1,4 @@
-// MaiaOS 1.0 — a simple desktop for the Pulsar D, written in Pleione.
+// MaiaOS 2.0 — a simple desktop for the Pulsar D, written in Pleione.
 //
 // This file: hardware addresses and the small runtime the rest of the
 // system uses (memory, strings, numbers, time and sound).
@@ -34,6 +34,18 @@ const K_RIGHT = 0x84;
 const K_DELETE = 0x85;
 const K_HOME = 0x86;
 const K_END = 0x87;
+
+// ---- device registers ---------------------------------------------------------
+
+fn peek(addr: int) -> int {
+    var p: *int = addr as *int;
+    return *p;
+}
+
+fn poke(addr: int, value: int) {
+    var p: *int = addr as *int;
+    *p = value;
+}
 
 // ---- the debug console (seen in the terminal that runs maia) ---------------
 

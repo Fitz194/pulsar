@@ -103,6 +103,8 @@ pub enum Item {
     ExternVar(String, TypeExpr),
     ExternFn(String, Vec<Param>, TypeExpr),
     Asm(String),
+    /// `embed NAME = "program.s" at ADDR;`
+    Embed(String, String, Expr, usize),
 }
 
 /// One source file's items, with its name for error messages.

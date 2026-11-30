@@ -1,0 +1,238 @@
+// Programs: .APP files on the disk, and running them.
+//
+// A .APP file is one header sector followed by the program's machine code:
+//
+//   magic   "MAIAAPP1"
+//   load    where the code is loaded and starts (USER_BASE)
+//   size    bytes of code
+//   title   the name shown under its icon
+//   icon    16x16 pixel art
+//
+// MaiaOS comes with three, assembled from examples/ when MaiaOS is built and
+// installed on the disk the first time it starts (or when they change).
+
+const MAX_PROGS = 7;
+const HDR_BYTES = 512;
+
+struct AppHeader {
+    magic: [8]byte;
+    load: int;
+    size: int;
+    title: [16]byte;
+    icon: [256]byte;
+}
+
+embed pong_code = "../examples/pong.s" at 0x400000;
+embed aethori_code = "../examples/shooter.s" at 0x400000;
+embed crashtest_code = "../examples/crashtest.s" at 0x400000;
+
+var app_hdr: [512]byte;          // a header being read or written
+
+// The programs on the disk, for the desktop.
+var prog_count: int;
+var prog_files: [7]int;          // directory slots
+var prog_titles: [112]byte;      // 7 titles of 16 bytes
+var prog_icons: [7168]byte;      // 7 icons of 32x32
+var prog_version: int = -1;      // fs_version when the list was made
+
+fn hdr() -> *AppHeader {
+    return &app_hdr[0] as *AppHeader;
+}
+
+fn hdr_ok(h: *AppHeader) -> int {
+    var magic: *byte = "MAIAAPP1";
+    for (var i: int = 0; i < 8; i += 1) {
+        if (h.magic[i] != magic[i]) {
+            return 0;
+        }
+    }
+    return h.load == USER_BASE && h.size > 0 && h.size <= FS_MAX_SIZE - HDR_BYTES;
+}
+
+// Writes a program file, unless the disk already has this exact one.
+fn install(file: *byte, title: *byte, code: *byte, icon: *byte) {
+    var size: int = *(code as *int);
+    // Build the whole file in user memory (nothing runs there yet).
+    var out: *byte = USER_BASE as *byte;
+    memset(out, 0, HDR_BYTES);
+    var h: *AppHeader = out as *AppHeader;
+    strncpy(&h.magic[0], "MAIAAPP1", 9);
+    h.load = USER_BASE;
+    h.size = size;
+    strncpy(&h.title[0], title, 16);
+    memcpy(&h.icon[0], icon, 256);
+    memcpy(out + HDR_BYTES, code + 8, size);
+    var total: int = HDR_BYTES + size;
+
+    var old: *byte = (USER_BASE + 0x100000) as *byte;
+    if (fs_read(file, old, total) == total) {
+        var same: int = 1;
+        for (var i: int = 0; i < total; i += 1) {
+            if (old[i] != out[i]) {
+                same = 0;
+                i = total;
+            }
+        }
+        if (same) {
+            return;
+        }
+    }
+    if (fs_write(file, out, total)) {
+        log("MaiaOS: installed ");
+        log(file);
+        log("\n");
+    }
+}
+
+fn install_programs() {
+    install("PONG.APP", "PONG", &pong_code[0], &art_programs[0]);
+    install("AETHORI.APP", "AETHORI", &aethori_code[0], &art_programs[256]);
+    install("CRASHTEST.APP", "CRASH TEST", &crashtest_code[0], &art_programs[512]);
+}
+
+// Re-reads the list of programs if the disk changed.
+fn refresh_programs() {
+    if (prog_version == fs_version) {
+        return;
+    }
+    prog_version = fs_version;
+    prog_count = 0;
+    for (var i: int = 0; i < FS_FILES && prog_count < MAX_PROGS; i += 1) {
+        if (fs_dir[i].used && ends_with(&fs_dir[i].name[0], ".APP")) {
+            fs_read(&fs_dir[i].name[0], &app_hdr[0], HDR_BYTES);
+            var h: *AppHeader = hdr();
+            if (hdr_ok(h)) {
+                var k: int = prog_count;
+                prog_files[k] = i;
+                strncpy(&prog_titles[k * 16], &h.title[0], 16);
+                scale_icon(&h.icon[0], &prog_icons[k * 1024]);
+                prog_count += 1;
+            }
+        }
+    }
+}
+
+fn prog_title(k: int) -> *byte {
+    return &prog_titles[k * 16];
+}
+
+// ---- running a program --------------------------------------------------------
+
+// Puts the video, sound and input back as a program expects to find them.
+fn reset_hardware_for_program() {
+    default_palette();
+    var v: *int = VIDEO as *int;
+    v[V_SPR_COUNT] = 0;
+    v[V_FB_BASE] = FB;
+    noclip();
+    fill(0, 0, SCREEN_W, SCREEN_H, 0);
+    silence();
+    drain_keys();
+}
+
+fn silence() {
+    for (var i: int = 0; i < 4; i += 1) {
+        tone(i, 0, 0, 0, 0);
+    }
+}
+
+fn drain_keys() {
+    var inp: *int = INPUT as *int;
+    while (inp[6] > 0) {
+        var k: int = inp[5];
+    }
+}
+
+// The VGA colours, a 6x6x6 colour cube and a grey ramp: the palette the
+// chip starts with, which games expect.
+fn default_palette() {
+    var vga: [16]int;
+    vga[0] = 0x000000;  vga[1] = 0x0000AA;  vga[2] = 0x00AA00;  vga[3] = 0x00AAAA;
+    vga[4] = 0xAA0000;  vga[5] = 0xAA00AA;  vga[6] = 0xAA5500;  vga[7] = 0xAAAAAA;
+    vga[8] = 0x555555;  vga[9] = 0x5555FF;  vga[10] = 0x55FF55; vga[11] = 0x55FFFF;
+    vga[12] = 0xFF5555; vga[13] = 0xFF55FF; vga[14] = 0xFFFF55; vga[15] = 0xFFFFFF;
+    for (var i: int = 0; i < 16; i += 1) {
+        set_colour(i, vga[i]);
+    }
+    var levels: [6]int;
+    levels[0] = 0;   levels[1] = 95;  levels[2] = 135;
+    levels[3] = 175; levels[4] = 215; levels[5] = 255;
+    for (var c: int = 0; c < 216; c += 1) {
+        set_colour(16 + c, levels[c / 36] << 16 | levels[c / 6 % 6] << 8 | levels[c % 6]);
+    }
+    for (var g: int = 0; g < 24; g += 1) {
+        var v: int = 8 + 10 * g;
+        set_colour(232 + g, v << 16 | v << 8 | v);
+    }
+}
+
+// Loads a program from the disk and runs it in user mode until it ends.
+// Returns how it ended (EXIT_...), or 0 if it couldn't be run.
+fn run_program(file: *byte) -> int {
+    var slot: int = fs_find(file);
+    if (slot < 0) {
+        show_alert("CAN'T RUN THAT", "THERE'S NO PROGRAM CALLED", file, "");
+        return 0;
+    }
+    fs_read(file, &app_hdr[0], HDR_BYTES);
+    var h: *AppHeader = hdr();
+    if (!hdr_ok(h) || fs_dir[slot].size < HDR_BYTES + h.size) {
+        show_alert("CAN'T RUN THAT", file, "ISN'T A MAIAOS PROGRAM.", "");
+        return 0;
+    }
+    var title: [16]byte;
+    strncpy(&title[0], &h.title[0], 16);
+    disk_io(DISK_READ, FS_DATA_START + slot * FS_SLOT_SECTORS + 1, USER_BASE as *byte, (h.size + SECTOR - 1) / SECTOR);
+
+    // Hand the machine over: core 1 rests, the hardware is reset, the timer
+    // lets the kernel look in 20 times a second, and the program can only
+    // reach its own regions.
+    log("MaiaOS: running ");
+    log(&title[0]);
+    log("\n");
+    core1_park();
+    reset_hardware_for_program();
+    mpu_setup();
+    prog_kill = 0;
+    prog_running = 1;
+    csr_write(CSR_KIMASK, IRQ_TIMER);
+    poke(TIMER_INTERVAL, cpuid(4) / 20);
+
+    var code: int = enter_user(USER_BASE, USER_STACK);
+
+    // Back in MaiaOS.
+    prog_running = 0;
+    poke(TIMER_INTERVAL, 0);
+    csr_write(CSR_KIMASK, 0);
+    csr_write(CSR_IPEND, IRQ_TIMER);
+    core1_resume_maiaos();
+    restore_desktop_hardware();
+    if (code == EXIT_CRASH) {
+        log("MaiaOS: the program crashed and was stopped\n");
+        sb_clear();
+        sb_str(&title[0]);
+        sb_str(" CRASHED AND WAS STOPPED.");
+        var l1: [64]byte;
+        strncpy(&l1[0], sb_get(), 64);
+        sb_clear();
+        sb_crash_reason();
+        var l2: [64]byte;
+        strncpy(&l2[0], sb_get(), 64);
+        sb_clear();
+        sb_crash_where();
+        sb_str(". MAIAOS IS FINE.");
+        show_alert("PROGRAM STOPPED", &l1[0], &l2[0], sb_get());
+    } else {
+        log("MaiaOS: back from the program\n");
+    }
+    return code;
+}
+
+fn restore_desktop_hardware() {
+    init_palette();
+    noclip();
+    silence();
+    drain_keys();
+    init_pointer();
+    dirty = 1;
+}

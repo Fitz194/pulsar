@@ -243,9 +243,15 @@ fn show_regs(m: &Machine) {
         ("ipend", m.bus.pending[0], m.bus.pending[1]),
         ("epc", c0.epc, c1.epc),
         ("ivec", c0.ivec, c1.ivec),
+        ("tvec", c0.tvec, c1.tvec),
+        ("cause", c0.cause, c1.cause),
+        ("tval", c0.tval, c1.tval),
+        ("kimask", c0.kimask, c1.kimask),
     ] {
         println!("{name:>6}  {a:#018x}    {b:#018x}");
     }
+    let mode = |c: &pulsar_core::Cpu| if c.user_mode() { "user" } else { "kernel" };
+    println!("{:>6}  {:<22}{}", "mode", mode(c0), mode(c1));
 }
 
 fn parse_addr(image: &Image, s: &str) -> Option<u64> {

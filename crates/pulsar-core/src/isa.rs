@@ -114,6 +114,7 @@ opcodes! {
     Iret  = 0x06, "iret",  None;
     Csrr  = 0x07, "csrr",  CsrRead;
     Csrw  = 0x08, "csrw",  CsrWrite;
+    Sys   = 0x09, "sys",   None;
 
     Add  = 0x10, "add",  R;
     Sub  = 0x11, "sub",  R;
@@ -180,7 +181,9 @@ opcodes! {
 
 /// Control and status registers, read with `csrr` and written with `csrw`.
 pub mod csr {
-    /// Bit 0: interrupts enabled (IE). Bit 1: IE before the last interrupt (PIE).
+    /// Bit 0: interrupts enabled (IE). Bit 1: IE before the last interrupt
+    /// (PIE). Bit 2: user mode (U). Bit 3: the mode before the last trap (PU).
+    /// Bit 4: in a trap handler (T).
     pub const STATUS: u16 = 0;
     /// Address of the interrupt handler.
     pub const IVEC: u16 = 1;
@@ -192,14 +195,74 @@ pub mod csr {
     pub const IPEND: u16 = 4;
     /// Which interrupts may wake `wfi` or be taken.
     pub const IMASK: u16 = 5;
+    /// Address of the trap handler, for faults, `sys` and kernel interrupts.
+    /// 0 means none: a fault stops the core.
+    pub const TVEC: u16 = 6;
+    /// Extra information about the last trap: the address for an access
+    /// fault, the instruction word for an illegal or privileged instruction.
+    pub const TVAL: u16 = 7;
+    /// Free for the kernel (a trap handler saves `sp` here).
+    pub const SCRATCH: u16 = 8;
+    /// Interrupts that trap to the kernel (`tvec`) while in user mode,
+    /// whatever user code does with `imask`.
+    pub const KIMASK: u16 = 9;
+    /// Memory protection: region k's base is CSR `MPU + 3k`, its limit
+    /// (exclusive) `MPU + 3k + 1` and its permissions `MPU + 3k + 2`.
+    pub const MPU: u16 = 10;
+    /// Number of memory protection regions.
+    pub const MPU_REGIONS: usize = 4;
 
     /// Assembly names, indexed by CSR number.
-    pub const NAMES: [&str; 6] = ["status", "ivec", "epc", "cause", "ipend", "imask"];
+    pub const NAMES: [&str; 22] = [
+        "status",
+        "ivec",
+        "epc",
+        "cause",
+        "ipend",
+        "imask",
+        "tvec",
+        "tval",
+        "scratch",
+        "kimask",
+        "mpu0_base",
+        "mpu0_limit",
+        "mpu0_perm",
+        "mpu1_base",
+        "mpu1_limit",
+        "mpu1_perm",
+        "mpu2_base",
+        "mpu2_limit",
+        "mpu2_perm",
+        "mpu3_base",
+        "mpu3_limit",
+        "mpu3_perm",
+    ];
 
     /// Looks up a CSR number by name.
     pub fn from_name(name: &str) -> Option<u16> {
         NAMES.iter().position(|&n| n == name).map(|i| i as u16)
     }
+}
+
+/// Memory protection permissions (`mpuN_perm` bits).
+pub mod perm {
+    pub const READ: u64 = 1;
+    pub const WRITE: u64 = 2;
+    pub const EXEC: u64 = 4;
+}
+
+/// `cause` values for traps to `tvec`. Interrupts use their bit number
+/// (0 vblank, 1 timer); faults and `sys` start at 16.
+pub mod cause {
+    pub const ILLEGAL_INSTRUCTION: u64 = 16;
+    pub const MISALIGNED: u64 = 17;
+    pub const BUS_ERROR: u64 = 18;
+    /// User code touched memory outside its regions.
+    pub const PROTECTION: u64 = 19;
+    /// User code ran a kernel-only instruction (`halt`, `iret`, most `csrw`s).
+    pub const PRIVILEGED: u64 = 20;
+    /// A `sys` instruction (`epc` is the instruction after it).
+    pub const SYSCALL: u64 = 21;
 }
 
 /// Interrupt sources (bit masks for `ipend` and `imask`).

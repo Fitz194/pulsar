@@ -25,6 +25,7 @@ struct DirEnt {
 var fs_super: [512]byte;
 var fs_dir: [16]DirEnt;          // exactly one sector
 var fs_formatted_now: int;       // set when this boot created a fresh disk
+var fs_version: int;             // goes up whenever a file is written or deleted
 
 // Moves `count` sectors between the disk and RAM. Returns 0 if it worked.
 fn disk_io(cmd: int, sector: int, addr: *byte, count: int) -> int {
@@ -42,6 +43,7 @@ fn disk_sectors() -> int {
 }
 
 fn fs_flush_dir() {
+    fs_version += 1;
     disk_io(DISK_WRITE, 1, &fs_dir[0] as *byte, 1);
 }
 
@@ -66,7 +68,7 @@ fn fs_init() {
     memset(&fs_dir[0] as *byte, 0, SECTOR);
     fs_flush_dir();
     fs_formatted_now = 1;
-    var readme: *byte = "WELCOME TO MAIAOS!\n\nTHIS IS NOTES. TYPE ANYWHERE TO EDIT, THEN PRESS SAVE.\n\nDOUBLE-CLICK AN ICON ON THE LEFT TO OPEN AN APP.\nDRAG A WINDOW BY ITS TITLE BAR, AND CLOSE IT WITH\nTHE BOX IN ITS TOP-LEFT CORNER.\n\nNOTES, PAINT AND THE TERMINAL SAVE TO THE MAIA DISK,\nSO YOUR WORK IS STILL HERE NEXT TIME.\n\nTRY THE TERMINAL: TYPE HELP.\n\nLIFE RUNS ON THE SECOND CORE - WATCH IT IN MONITOR.\n";
+    var readme: *byte = "WELCOME TO MAIAOS!\n\nTHIS IS NOTES. TYPE ANYWHERE TO EDIT, THEN PRESS SAVE.\n\nDOUBLE-CLICK AN ICON ON THE LEFT TO OPEN AN APP.\nDRAG A WINDOW BY ITS TITLE BAR, AND CLOSE IT WITH\nTHE BOX IN ITS TOP-LEFT CORNER.\n\nNOTES, PAINT AND THE TERMINAL SAVE TO THE MAIA DISK,\nSO YOUR WORK IS STILL HERE NEXT TIME.\n\nPONG AND AETHORI ARE IN THE SECOND COLUMN. PRESS ESC\nIN A GAME TO COME BACK TO THE DESKTOP.\n\nTRY THE TERMINAL: TYPE HELP.\n\nLIFE RUNS ON THE SECOND CORE - WATCH IT IN MONITOR.\n";
     fs_write("README.TXT", readme, strlen(readme));
     var notes: *byte = "MY NOTES\n";
     fs_write("NOTES.TXT", notes, strlen(notes));

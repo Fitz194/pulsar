@@ -22,7 +22,10 @@ fn fl_slot_of_row(row: int) -> int {
 
 fn files_open_slot(i: int) {
     var name: *byte = &fs_dir[i].name[0];
-    if (ends_with(name, ".IMG")) {
+    if (ends_with(name, ".APP")) {
+        fl_sel = -1;
+        run_program(name);
+    } else if (ends_with(name, ".IMG")) {
         paint_load(name);
         open_app(APP_PAINT);
     } else {
@@ -91,7 +94,11 @@ fn files_draw(x: int, y: int, w: int, h: int) {
             }
             var name: *byte = &fs_dir[i].name[0];
             // A tiny file-type badge: a picture or a page.
-            if (ends_with(name, ".IMG")) {
+            if (ends_with(name, ".APP")) {
+                fill(x + 8, ry + 1, 8, 8, C_ICONS + 1);
+                fill(x + 9, ry + 2, 6, 1, C_ICONS + 6);
+                fill(x + 9, ry + 4, 6, 4, C_ICONS + 5);
+            } else if (ends_with(name, ".IMG")) {
                 fill(x + 8, ry + 2, 8, 6, C_ICONS + 15);
                 fill(x + 9, ry + 5, 6, 2, C_ICONS + 12);
             } else {

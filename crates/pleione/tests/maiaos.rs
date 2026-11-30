@@ -3,6 +3,7 @@
 
 use std::path::Path;
 
+use pulsar_core::disk::Disk;
 use pulsar_core::{CoreState, Machine};
 
 const SECTOR: usize = 512;
@@ -12,19 +13,59 @@ fn icon(i: u64) -> (u64, u64) {
     (34, 38 + i * 48)
 }
 
+/// Where each program's icon is: Pong, Aethori, Crash Test.
+fn program(k: u64) -> (u64, u64) {
+    (88, 38 + k * 48)
+}
+
 struct Os {
     m: Machine,
 }
 
 impl Os {
     fn boot() -> Self {
+        Self::boot_with(None)
+    }
+
+    /// Boots MaiaOS, optionally with a disk from an earlier run.
+    fn boot_with(disk: Option<Vec<u8>>) -> Self {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../maiaos");
         let image = pleione::build_path(&dir).unwrap_or_else(|e| panic!("{e}"));
         let mut m = Machine::with_ram(32 * 1024 * 1024);
         m.load(image.base, &image.bytes).unwrap();
+        if let Some(d) = disk {
+            m.bus.disk = Disk::from_bytes(d);
+        }
         let mut os = Os { m };
         os.frames(70); // the boot screen
         os
+    }
+
+    /// Writes a file straight into MaiaFS on the disk (for a disk that will
+    /// be booted next).
+    fn put_file(disk: &mut [u8], name: &str, data: &[u8]) {
+        let slot = (0..16)
+            .find(|s| disk[SECTOR + s * 32 + 24] == 0)
+            .expect("a free slot");
+        let e = &mut disk[SECTOR + slot * 32..SECTOR + slot * 32 + 32];
+        e.fill(0);
+        e[..name.len()].copy_from_slice(name.as_bytes());
+        e[16..24].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        e[24] = 1;
+        let start = (16 + slot * 64) * SECTOR;
+        disk[start..start + data.len()].copy_from_slice(data);
+    }
+
+    fn key(&mut self, k: u8) {
+        self.m.bus.type_key(k);
+        self.frames(4);
+    }
+
+    fn pad(&mut self, buttons: u8) {
+        self.m.bus.input[0] = buttons;
+        self.frames(4);
+        self.m.bus.input[0] = 0;
+        self.frames(2);
     }
 
     fn frames(&mut self, n: usize) {
@@ -94,7 +135,7 @@ impl Os {
 fn boots_formats_the_disk_and_shows_the_readme() {
     let mut os = Os::boot();
     let log = os.console();
-    assert!(log.contains("MaiaOS 1.0 starting"), "{log}");
+    assert!(log.contains("MaiaOS 2.0 starting"), "{log}");
     assert!(log.contains("formatting"), "{log}");
     assert!(log.contains("desktop ready"), "{log}");
     assert_eq!(&os.m.bus.disk.bytes()[..8], b"MAIAFS01");
@@ -158,4 +199,123 @@ fn windows_drag_and_life_runs_on_core_1() {
     os.frames(3);
     // The window moved right by 100: its title bar is now under x = 400.
     assert_eq!(os.pixel(400, 118), 19, "the active title bar colour");
+}
+
+const ESC: u8 = 27;
+
+#[test]
+fn programs_are_installed_on_the_disk() {
+    let os = Os::boot();
+    for name in ["PONG.APP", "AETHORI.APP", "CRASHTEST.APP"] {
+        let f = os.file(name).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(&f[..8], b"MAIAAPP1");
+        assert_eq!(u64::from_le_bytes(f[8..16].try_into().unwrap()), 0x40_0000);
+    }
+}
+
+#[test]
+fn pong_runs_in_user_mode_and_esc_brings_back_the_desktop() {
+    let mut os = Os::boot();
+    os.double_click(program(0));
+    os.frames(10);
+    assert!(os.console().contains("running PONG"));
+    assert!(os.m.cores[0].user_mode(), "Pong runs in user mode");
+    os.pad(64); // Start: one player, against core 1
+    os.frames(30);
+    assert!(
+        os.m.cores[1].user_mode(),
+        "Pong's opponent runs on core 1, in user mode too"
+    );
+    assert_ne!(os.pixel(320, 5), 22, "Pong has the screen");
+
+    os.key(ESC);
+    os.frames(4);
+    assert!(os.console().contains("back from the program"));
+    assert!(!os.m.cores[0].user_mode());
+    assert!(!os.m.cores[1].user_mode(), "core 1 is back running MaiaOS");
+    assert_eq!(os.pixel(320, 5), 22, "the desktop is back");
+}
+
+#[test]
+fn aethori_plays_under_maiaos() {
+    let mut os = Os::boot();
+    os.double_click(program(1));
+    os.pad(64);
+    // Fire for a few seconds: the Varek (on core 1) arrive and the score moves.
+    os.m.bus.input[0] = 16;
+    os.frames(500);
+    os.m.bus.input[0] = 0;
+    assert!(os.m.cores[0].user_mode() && os.m.cores[1].user_mode());
+    os.key(ESC);
+    os.frames(4);
+    assert!(os.console().contains("back from the program"));
+}
+
+#[test]
+fn a_misbehaving_program_is_stopped_and_nothing_is_harmed() {
+    let mut os = Os::boot();
+    let maiaos_code = os.m.bus.ram()[0x1000..0x1100].to_vec();
+    let readme = os.file("README.TXT").unwrap();
+    os.double_click(program(2));
+    os.frames(250); // it waits three seconds, then tries to overwrite MaiaOS
+    let log = os.console();
+    assert!(log.contains("crashed and was stopped"), "{log}");
+    assert!(!os.m.cores[0].user_mode());
+    assert_eq!(
+        &os.m.bus.ram()[0x1000..0x1100],
+        &maiaos_code[..],
+        "MaiaOS untouched"
+    );
+    assert_eq!(os.file("README.TXT").unwrap(), readme, "files untouched");
+    // The alert is on screen (its title bar is the active colour), and the
+    // desktop still works: Enter closes it, and Notes opens.
+    assert_eq!(os.pixel(170, 132), 19);
+    os.key(10);
+    os.double_click(icon(2));
+    os.typ("write after.txt still here\n");
+    assert_eq!(os.file("AFTER.TXT").as_deref(), Some(&b"STILL HERE\n"[..]));
+}
+
+#[test]
+fn a_program_that_hangs_can_be_quit() {
+    // Put a program that loops forever on the disk, then boot again.
+    let os = Os::boot();
+    let mut disk = os.m.bus.disk.bytes().to_vec();
+    let code = pulsar_asm::assemble_at("spin: j spin", 0x40_0000)
+        .unwrap()
+        .bytes;
+    let mut app = vec![0u8; SECTOR];
+    app[..8].copy_from_slice(b"MAIAAPP1");
+    app[8..16].copy_from_slice(&0x40_0000u64.to_le_bytes());
+    app[16..24].copy_from_slice(&(code.len() as u64).to_le_bytes());
+    app[24..28].copy_from_slice(b"HANG");
+    app.extend_from_slice(&code);
+    Os::put_file(&mut disk, "HANG.APP", &app);
+
+    let mut os = Os::boot_with(Some(disk));
+    os.double_click(icon(2));
+    os.typ("run hang\n");
+    os.frames(60);
+    assert!(os.m.cores[0].user_mode(), "still spinning");
+    os.key(ESC);
+    os.frames(10);
+    assert!(!os.m.cores[0].user_mode());
+    assert!(os.console().contains("back from the program"));
+}
+
+#[test]
+fn a_crashing_app_is_closed_and_maiaos_carries_on() {
+    let mut os = Os::boot();
+    os.double_click(icon(2));
+    os.typ("crash\n");
+    let log = os.console();
+    assert!(log.contains("recovered from a crash"), "{log}");
+    // The terminal is closed; open it again and it works.
+    os.key(10); // close the alert
+    os.double_click(icon(2));
+    os.typ("write ok.txt maiaos survived\n");
+    assert_eq!(
+        os.file("OK.TXT").as_deref(),
+        Some(&b"MAIAOS SURVIVED\n"[..])
+    );
 }

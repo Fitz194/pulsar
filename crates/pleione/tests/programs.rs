@@ -200,3 +200,56 @@ fn helpful_errors() {
     let e = compile_error("fn main() {\n  var x: int = 1\n}");
     assert!(e.starts_with("t.ple:3:"), "{e}");
 }
+
+#[test]
+fn embedded_programs_and_stack_placement() {
+    // An assembly program, embedded and assembled to run at 0x200000. The
+    // Pleione program copies it there and calls it.
+    let dir = std::env::temp_dir().join(format!("pleione-embed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("guest.s"),
+        "    la r2, msg\n    ld r1, [r2]\n    ret\n.align 8\nmsg: .dword 1234\n",
+    )
+    .unwrap();
+    let src = r#"
+        const STACK_TOP = 0x00300000;
+        embed guest = "guest.s" at 0x200000;
+        fn main() {
+            var size: int = *(&guest[0] as *int);
+            print_int(size); putc(' ');
+            memcopy(0x200000 as *byte, &guest[8], size);
+            var f: fn() -> int = 0x200000 as fn() -> int;
+            print_int(f()); putc(' ');
+            var local: int;
+            print_int((&local as int) < 0x00300000 && (&local as int) > 0x002F0000);
+        }
+        fn memcopy(d: *byte, s: *byte, n: int) {
+            for (var i: int = 0; i < n; i += 1) { d[i] = s[i]; }
+        }
+    "#;
+    let file = dir.join("test.ple").display().to_string();
+    let sources = vec![
+        ("prelude.ple".to_string(), PRELUDE.to_string()),
+        (file, src.to_string()),
+    ];
+    let asm = pleione::compile(&sources).unwrap_or_else(|e| panic!("{e}"));
+    let image = pulsar_asm::assemble(&asm).unwrap();
+    let mut m = Machine::with_ram(8 * 1024 * 1024);
+    m.load(image.base, &image.bytes).unwrap();
+    assert_eq!(m.run(10_000_000), RunOutcome::Stopped);
+    assert_eq!(
+        String::from_utf8(m.bus.take_console()).unwrap(),
+        "24 1234 1"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn embed_errors_name_the_file() {
+    let e = compile_error("embed g = \"no_such_file.s\" at 0x1000;\nfn main() {}");
+    assert!(
+        e.contains("can't read") && e.contains("no_such_file.s"),
+        "{e}"
+    );
+}

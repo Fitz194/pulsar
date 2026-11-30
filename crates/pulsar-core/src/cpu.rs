@@ -16,12 +16,31 @@
 //! | L2 miss (RAM over the shared bus) | 12, plus any wait for the bus |
 //! | Device register access | 4 |
 //! | Entering an interrupt handler | 2 |
+//!
+//! ## User mode and traps
+//!
+//! A core starts in kernel mode, where everything is allowed. A kernel puts
+//! a program in **user mode** by setting `PU` in `status` and running `iret`.
+//! In user mode:
+//!
+//! * every fetch, load and store must fall inside one of the four memory
+//!   protection regions (`mpuN_base` .. `mpuN_limit`) with the right
+//!   permission, or it's a protection fault;
+//! * `halt`, `iret` and `csrr`/`csrw` (except `imask` and `ipend`) are
+//!   privileged instructions;
+//! * interrupts in `kimask` trap to the kernel even if user code has
+//!   interrupts switched off. A trap taken while the core sleeps in `wfi`
+//!   returns to the `wfi`, so the program never notices.
+//!
+//! Faults, `sys`, and those kernel interrupts **trap** to `tvec` in kernel
+//! mode. If `tvec` is 0, or the core is already handling a trap (`T`), a
+//! fault stops the core as it always did.
 
 use std::fmt;
 
 use crate::bus::{Bus, BusError};
 use crate::cache::{CoreCaches, Level, L2_HIT_CYCLES, MMIO_CYCLES};
-use crate::isa::{csr, decode, Instr, Opcode};
+use crate::isa::{cause, csr, decode, perm, Instr, Opcode};
 use crate::{MODEL_NUMBER, NUM_CORES};
 
 /// Extra ticks for a multiply.
@@ -37,6 +56,12 @@ pub const IRQ_ENTRY_CYCLES: u32 = 2;
 pub const STATUS_IE: u64 = 1 << 0;
 /// `status` bit: interrupts were enabled before the current interrupt.
 pub const STATUS_PIE: u64 = 1 << 1;
+/// `status` bit: the core is in user mode.
+pub const STATUS_U: u64 = 1 << 2;
+/// `status` bit: the core was in user mode before the current trap.
+pub const STATUS_PU: u64 = 1 << 3;
+/// `status` bit: the core is handling a trap (a fault now can't be handled).
+pub const STATUS_T: u64 = 1 << 4;
 
 /// Why a core stopped unexpectedly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +72,26 @@ pub enum Fault {
     Misaligned { pc: u64, addr: u64 },
     /// An access to an address with nothing mapped there.
     Bus { pc: u64, addr: u64 },
+    /// User code touched memory outside its protection regions.
+    Protection { pc: u64, addr: u64 },
+    /// User code ran a kernel-only instruction.
+    Privileged { pc: u64, word: u32 },
+    /// A `sys` instruction with no trap handler to take it.
+    Syscall { pc: u64 },
+}
+
+impl Fault {
+    /// The trap this fault becomes: (`cause`, `tval`, `epc`).
+    fn trap(self) -> (u64, u64, u64) {
+        match self {
+            Fault::IllegalInstruction { pc, word } => (cause::ILLEGAL_INSTRUCTION, word as u64, pc),
+            Fault::Misaligned { pc, addr } => (cause::MISALIGNED, addr, pc),
+            Fault::Bus { pc, addr } => (cause::BUS_ERROR, addr, pc),
+            Fault::Protection { pc, addr } => (cause::PROTECTION, addr, pc),
+            Fault::Privileged { pc, word } => (cause::PRIVILEGED, word as u64, pc),
+            Fault::Syscall { pc } => (cause::SYSCALL, 0, pc.wrapping_add(4)),
+        }
+    }
 }
 
 impl fmt::Display for Fault {
@@ -59,6 +104,19 @@ impl fmt::Display for Fault {
                 write!(f, "misaligned access to {addr:#x} at {pc:#x}")
             }
             Fault::Bus { pc, addr } => write!(f, "bus error: nothing at {addr:#x} (pc {pc:#x})"),
+            Fault::Protection { pc, addr } => {
+                write!(
+                    f,
+                    "protection fault: user code touched {addr:#x} at {pc:#x}"
+                )
+            }
+            Fault::Privileged { pc, word } => {
+                write!(
+                    f,
+                    "privileged instruction {word:#010x} in user mode at {pc:#x}"
+                )
+            }
+            Fault::Syscall { pc } => write!(f, "sys at {pc:#x} with no trap handler"),
         }
     }
 }
@@ -115,6 +173,16 @@ pub struct Cpu {
     pub epc: u64,
     pub cause: u64,
     pub imask: u64,
+    pub tvec: u64,
+    pub tval: u64,
+    pub scratch: u64,
+    pub kimask: u64,
+    /// Memory protection regions: (base, limit, permissions).
+    pub mpu: [(u64, u64, u64); csr::MPU_REGIONS],
+    /// Traps taken (faults, `sys` and kernel interrupts).
+    pub traps: u64,
+    /// Asleep in (or just woken from) `wfi`, for returning to it after a trap.
+    in_wfi: bool,
 }
 
 fn lanes(a: u64, b: u64, bits: u32, f: impl Fn(u64, u64) -> u64) -> u64 {
@@ -151,7 +219,69 @@ impl Cpu {
             epc: 0,
             cause: 0,
             imask: 0,
+            tvec: 0,
+            tval: 0,
+            scratch: 0,
+            kimask: 0,
+            mpu: [(0, 0, 0); csr::MPU_REGIONS],
+            traps: 0,
+            in_wfi: false,
         }
+    }
+
+    /// True in user mode.
+    pub fn user_mode(&self) -> bool {
+        self.status & STATUS_U != 0
+    }
+
+    /// The interrupts that wake this core from `wfi`: its own, plus the
+    /// kernel's while it runs user code.
+    pub fn wake_mask(&self) -> u64 {
+        if self.user_mode() {
+            self.imask | self.kimask
+        } else {
+            self.imask
+        }
+    }
+
+    /// Restarts the core in kernel mode at `pc` (what `CORE1_START` does).
+    pub fn restart(&mut self, pc: u64) {
+        self.pc = pc;
+        self.state = CoreState::Running;
+        self.status = 0;
+        self.imask = 0;
+        self.kimask = 0;
+        self.stall = 0;
+        self.in_wfi = false;
+    }
+
+    /// Does a protection region allow this access? (Only asked in user mode.)
+    fn mpu_allows(&self, addr: u64, size: u64, want: u64) -> bool {
+        self.mpu.iter().any(|&(base, limit, p)| {
+            p & want == want && addr >= base && addr.saturating_add(size) <= limit
+        })
+    }
+
+    fn check_access(&self, pc: u64, addr: u64, size: u8, want: u64) -> Result<(), Fault> {
+        if self.user_mode() && !self.mpu_allows(addr, size as u64, want) {
+            Err(Fault::Protection { pc, addr })
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Enters the trap handler at `tvec` in kernel mode.
+    fn trap(&mut self, cause: u64, tval: u64, epc: u64) {
+        let ie = self.status & STATUS_IE;
+        let pu = if self.user_mode() { STATUS_PU } else { 0 };
+        self.status = ie << 1 | pu | STATUS_T; // PIE = IE, kernel mode, IE off
+        self.epc = epc;
+        self.cause = cause;
+        self.tval = tval;
+        self.pc = self.tvec;
+        self.traps += 1;
+        self.in_wfi = false;
+        self.stall = IRQ_ENTRY_CYCLES;
     }
 
     /// Reads a register. `r0` always reads as zero.
@@ -207,19 +337,45 @@ impl Cpu {
             csr::CAUSE => self.cause,
             csr::IPEND => bus.pending[self.id as usize],
             csr::IMASK => self.imask,
+            csr::TVEC => self.tvec,
+            csr::TVAL => self.tval,
+            csr::SCRATCH => self.scratch,
+            csr::KIMASK => self.kimask,
+            n if (csr::MPU..csr::MPU + 3 * csr::MPU_REGIONS as u16).contains(&n) => {
+                let k = (n - csr::MPU) as usize;
+                let r = self.mpu[k / 3];
+                [r.0, r.1, r.2][k % 3]
+            }
             _ => 0,
         }
     }
 
     fn write_csr(&mut self, n: i64, value: u64, bus: &mut Bus) {
         match n as u16 {
-            csr::STATUS => self.status = value & (STATUS_IE | STATUS_PIE),
+            // U only changes through traps and `iret`.
+            csr::STATUS => {
+                self.status =
+                    value & (STATUS_IE | STATUS_PIE | STATUS_PU | STATUS_T) | self.status & STATUS_U
+            }
             csr::IVEC => self.ivec = value & !3,
             csr::EPC => self.epc = value & !3,
             csr::CAUSE => self.cause = value,
             // Writing 1 bits acknowledges (clears) those interrupts.
             csr::IPEND => bus.pending[self.id as usize] &= !value,
             csr::IMASK => self.imask = value,
+            csr::TVEC => self.tvec = value & !3,
+            csr::TVAL => self.tval = value,
+            csr::SCRATCH => self.scratch = value,
+            csr::KIMASK => self.kimask = value,
+            n if (csr::MPU..csr::MPU + 3 * csr::MPU_REGIONS as u16).contains(&n) => {
+                let k = (n - csr::MPU) as usize;
+                let r = &mut self.mpu[k / 3];
+                match k % 3 {
+                    0 => r.0 = value,
+                    1 => r.1 = value,
+                    _ => r.2 = value & (perm::READ | perm::WRITE | perm::EXEC),
+                }
+            }
             _ => {}
         }
     }
@@ -227,10 +383,11 @@ impl Cpu {
     /// Advances this core by one tick.
     #[inline]
     pub fn step(&mut self, bus: &mut Bus) {
+        let pending = bus.pending[self.id as usize];
         match self.state {
             CoreState::Running => {}
             // Wake from `wfi` once an interrupt we listen for is pending.
-            CoreState::Waiting if bus.pending[self.id as usize] & self.imask != 0 => {
+            CoreState::Waiting if pending & self.wake_mask() != 0 => {
                 self.state = CoreState::Running;
             }
             _ => return,
@@ -242,7 +399,19 @@ impl Cpu {
             return;
         }
 
-        let ready = bus.pending[self.id as usize] & self.imask;
+        // The kernel's interrupts interrupt user code, whatever it has set.
+        let kernel = pending & self.kimask;
+        if kernel != 0 && self.user_mode() && self.tvec != 0 {
+            let epc = if self.in_wfi {
+                self.pc.wrapping_sub(4)
+            } else {
+                self.pc
+            };
+            self.trap(kernel.trailing_zeros() as u64, 0, epc);
+            return;
+        }
+
+        let ready = pending & self.imask;
         if self.status & STATUS_IE != 0 && ready != 0 {
             self.enter_interrupt(ready.trailing_zeros() as u64);
             return;
@@ -250,7 +419,14 @@ impl Cpu {
 
         match self.execute(bus) {
             Ok(extra) => self.stall = extra,
-            Err(fault) => self.state = CoreState::Faulted(fault),
+            Err(fault) => {
+                if self.tvec != 0 && self.status & STATUS_T == 0 {
+                    let (cause, tval, epc) = fault.trap();
+                    self.trap(cause, tval, epc);
+                } else {
+                    self.state = CoreState::Faulted(fault);
+                }
+            }
         }
     }
 
@@ -258,7 +434,7 @@ impl Cpu {
         self.epc = self.pc;
         self.cause = cause;
         let ie = self.status & STATUS_IE;
-        self.status = ie << 1; // PIE = IE, IE = 0
+        self.status = self.status & !(STATUS_IE | STATUS_PIE) | ie << 1; // PIE = IE, IE = 0
         self.pc = self.ivec;
         self.interrupts += 1;
         self.stall = IRQ_ENTRY_CYCLES;
@@ -279,9 +455,11 @@ impl Cpu {
     /// Runs one instruction; returns how many extra ticks it needs.
     fn execute(&mut self, bus: &mut Bus) -> Result<u32, Fault> {
         let pc = self.pc;
+        self.in_wfi = false;
         if !pc.is_multiple_of(4) {
             return Err(Fault::Misaligned { pc, addr: pc });
         }
+        self.check_access(pc, pc, 4, perm::EXEC)?;
         let bus_fault = |e: BusError| Fault::Bus { pc, addr: e.addr };
         let word = bus.fetch(pc).map_err(bus_fault)?;
         let mut extra = match self.caches.fetch(pc) {
@@ -297,18 +475,37 @@ impl Cpu {
         let imm = i.imm as u64;
 
         use Opcode::*;
+        if self.user_mode() {
+            let allowed = match i.op {
+                Halt | Iret => false,
+                Csrr | Csrw => matches!(i.imm as u16, csr::IPEND | csr::IMASK),
+                _ => true,
+            };
+            if !allowed {
+                return Err(Fault::Privileged { pc, word });
+            }
+        }
         match i.op {
             Halt => self.state = CoreState::Halted,
+            Sys => return Err(Fault::Syscall { pc }),
             Nop | Fence => {}
             Cpuid => self.set_reg(i.rd, self.cpuid(a, bus.clock_hz)),
             Rdcyc => self.set_reg(i.rd, bus.now),
             Wfi => {
-                if bus.pending[self.id as usize] & self.imask == 0 {
+                if bus.pending[self.id as usize] & self.wake_mask() == 0 {
                     self.state = CoreState::Waiting;
+                    self.in_wfi = true;
                 }
             }
             Iret => {
-                self.status = (self.status & STATUS_PIE) >> 1 | (self.status & STATUS_PIE);
+                // IE = PIE, back to the mode before the trap, out of the handler.
+                let pie = self.status & STATUS_PIE;
+                let u = if self.status & STATUS_PU != 0 {
+                    STATUS_U
+                } else {
+                    0
+                };
+                self.status = pie >> 1 | pie | (self.status & STATUS_PU) | u;
                 next_pc = self.epc;
                 extra += BRANCH_CYCLES;
             }
@@ -361,6 +558,7 @@ impl Cpu {
                 let size = i.op.access_size().unwrap_or(8);
                 let addr = a.wrapping_add(imm);
                 check_aligned(pc, addr, size)?;
+                self.check_access(pc, addr, size, perm::READ)?;
                 let raw = bus.read(addr, size).map_err(bus_fault)?;
                 extra += self.data_cost(bus, addr);
                 let value = match i.op {
@@ -375,6 +573,7 @@ impl Cpu {
                 let size = i.op.access_size().unwrap_or(8);
                 let addr = a.wrapping_add(imm);
                 check_aligned(pc, addr, size)?;
+                self.check_access(pc, addr, size, perm::WRITE)?;
                 bus.write(addr, size, b).map_err(bus_fault)?;
                 extra += self.data_cost(bus, addr);
             }
@@ -382,6 +581,7 @@ impl Cpu {
                 // Lockstep execution makes this read–compare–write indivisible:
                 // the other core can't run between these steps.
                 check_aligned(pc, a, 8)?;
+                self.check_access(pc, a, 8, perm::READ | perm::WRITE)?;
                 let old = bus.read(a, 8).map_err(bus_fault)?;
                 if old == self.reg(i.rd) {
                     bus.write(a, 8, b).map_err(bus_fault)?;

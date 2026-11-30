@@ -62,32 +62,32 @@ fn t_clear() {
 fn terminal_open() {
     if (!t_started) {
         t_started = 1;
-        t_println("MAIAOS 1.0 TERMINAL");
+        t_println("MAIAOS 2.0 TERMINAL");
         t_println("TYPE HELP FOR A LIST OF COMMANDS.");
         t_putc('\n');
     }
 }
 
-// Splits the input into the command word and the rest.
+// Splits the command (in t_last) into the command word and the rest.
 var t_cmd: [72]byte;
 var t_arg: *byte;
 
 fn t_split() {
     var i: int = 0;
-    while (t_input[i] == ' ') {
+    while (t_last[i] == ' ') {
         i += 1;
     }
     var n: int = 0;
-    while (t_input[i] != 0 && t_input[i] != ' ') {
-        t_cmd[n] = t_input[i];
+    while (t_last[i] != 0 && t_last[i] != ' ') {
+        t_cmd[n] = t_last[i];
         n += 1;
         i += 1;
     }
     t_cmd[n] = 0;
-    while (t_input[i] == ' ') {
+    while (t_last[i] == ' ') {
         i += 1;
     }
-    t_arg = &t_input[i];
+    t_arg = &t_last[i];
 }
 
 fn t_is(name: *byte) -> int {
@@ -227,6 +227,32 @@ fn t_cmd_free() {
     t_println(sb_get());
 }
 
+fn t_cmd_run() {
+    if (*t_arg == 0) {
+        t_println("USAGE: RUN NAME   (PROGRAMS: PONG, AETHORI, CRASHTEST)");
+        return;
+    }
+    var name: [24]byte;
+    strncpy(&name[0], t_arg, 16);
+    if (!ends_with(&name[0], ".APP")) {
+        var n: int = strlen(&name[0]);
+        strncpy(&name[n], ".APP", 5);
+    }
+    if (fs_find(&name[0]) < 0) {
+        t_print("NO SUCH PROGRAM: ");
+        t_println(&name[0]);
+        return;
+    }
+    var code: int = run_program(&name[0]);
+    if (code == EXIT_DONE) {
+        t_println("THE PROGRAM FINISHED.");
+    } else if (code == EXIT_QUIT) {
+        t_println("YOU QUIT THE PROGRAM.");
+    } else if (code == EXIT_CRASH) {
+        t_println("THE PROGRAM CRASHED AND WAS STOPPED.");
+    }
+}
+
 fn t_cmd_help() {
     t_println("HELP           THIS LIST");
     t_println("LS             LIST FILES");
@@ -235,6 +261,8 @@ fn t_cmd_help() {
     t_println("RM NAME        DELETE A FILE");
     t_println("EDIT NAME      OPEN A FILE IN NOTES");
     t_println("OPEN APP       OPEN NOTES, PAINT, FILES, MONITOR...");
+    t_println("RUN PROGRAM    RUN PONG, AETHORI... (ESC TO QUIT)");
+    t_println("CRASH          CRASH THIS TERMINAL (MAIAOS SURVIVES)");
     t_println("CPU  TEMP  FREE  TIME  UPTIME  VER");
     t_println("ECHO TEXT  BEEP  CLEAR");
 }
@@ -267,7 +295,14 @@ fn t_run() {
             notes_load(t_arg);
             open_app(APP_NOTES);
         }
-    } else if (t_is("OPEN") || t_is("RUN")) {
+    } else if (t_is("RUN")) {
+        t_cmd_run();
+    } else if (t_is("CRASH")) {
+        // Crash the terminal on purpose: a load from an odd address.
+        t_println("CRASHING...");
+        var p: *int = 0x1003 as *int;
+        t_println(*p as *byte);
+    } else if (t_is("OPEN")) {
         var app: int = t_app_named(t_arg);
         if (app < 0) {
             t_println("APPS: NOTES PAINT TERMINAL FILES MONITOR LIFE ABOUT");
@@ -302,7 +337,7 @@ fn t_run() {
         sb_str("S");
         t_println(sb_get());
     } else if (t_is("VER")) {
-        t_println("MAIAOS 1.0 ON THE PULSAR D, WRITTEN IN PLEIONE");
+        t_println("MAIAOS 2.0 ON THE PULSAR D, WRITTEN IN PLEIONE");
     } else if (t_is("BEEP")) {
         tone(0, 523, 80, WAVE_SQUARE, 120);
         t_println("BEEP!");
@@ -317,10 +352,12 @@ fn terminal_key(k: int) {
     if (k == K_ENTER) {
         t_print("> ");
         t_println(&t_input[0]);
+        // Clear the line before running the command, so a command that
+        // crashes doesn't leave itself behind.
         strncpy(&t_last[0], &t_input[0], 72);
-        t_run();
         t_in_len = 0;
         t_input[0] = 0;
+        t_run();
     } else if (k == K_BACKSPACE) {
         if (t_in_len > 0) {
             t_in_len -= 1;

@@ -53,6 +53,15 @@ Read with `csrr rd, name` and written with `csrw name, rs`.
 | 3 | `cause` | Which interrupt was taken (its bit number) |
 | 4 | `ipend` | This core's pending interrupts. **Writing 1 bits clears them** (acknowledge) |
 | 5 | `imask` | Which interrupts this core listens to (for `wfi` and for being interrupted) |
+| 6 | `tvec` | Address of the trap handler (§4). 0: no handler, faults stop the core |
+| 7 | `tval` | About the last trap: the address for access faults, the instruction word for illegal and privileged instructions |
+| 8 | `scratch` | Free for the kernel, e.g. to save `sp` on entry to a trap handler |
+| 9 | `kimask` | Interrupts that trap to the kernel while the core is in user mode (§4) |
+| 10–21 | `mpu0_base` … `mpu3_perm` | Memory protection: four regions of `base`, `limit` (exclusive) and `perm` (bit 0 read, 1 write, 2 execute) |
+
+`status` bits: 0 `IE` (interrupts enabled), 1 `PIE` (`IE` before the current
+interrupt or trap), 2 `U` (user mode; changes only through traps and `iret`),
+3 `PU` (the mode before the current trap), 4 `T` (handling a trap).
 
 ## 2. Instruction encoding
 
@@ -89,9 +98,10 @@ CSR     | opcode   |   rd   |  rs1   |        csr number           |   csrr / cs
 | `0x03` | `cpuid rd, rs1` | `rd = cpuid(leaf = rs1)`, see §7 |
 | `0x04` | `rdcyc rd` | `rd` = ticks since reset (a constant-rate clock, like x86's TSC) |
 | `0x05` | `wfi` | Sleep until an interrupt in `imask` is pending (see §5) |
-| `0x06` | `iret` | Return from an interrupt: `pc = epc`, `IE = PIE` |
+| `0x06` | `iret` | Return from an interrupt or trap: `pc = epc`, `IE = PIE`, mode = `PU`, `T` cleared |
 | `0x07` | `csrr rd, csr` | Read a control register |
 | `0x08` | `csrw csr, rs1` | Write a control register |
+| `0x09` | `sys` | System call: trap to the kernel (`cause` 21, `epc` = the next instruction) |
 
 ### Arithmetic and logic, register–register (R-type)
 
@@ -203,13 +213,62 @@ R-type: `padd.b rd, rs1, rs2`.
 
 Any opcode not listed raises an illegal-instruction fault.
 
-## 4. Faults
+## 4. Faults, traps and user mode
 
-A core that hits a fault stops in the `Faulted` state, and the debugger shows why:
+### Faults
 
 * **Illegal instruction**: an unknown opcode.
 * **Misaligned access**: a load, store or instruction fetch at an unaligned address.
 * **Bus error**: an access to an address with nothing mapped there.
+* **Protection fault**: user code touched memory outside its regions.
+* **Privileged instruction**: user code ran a kernel-only instruction.
+
+With no trap handler (`tvec` = 0, as at reset), a fault stops the core in the
+`Faulted` state and the debugger shows why. With one, it **traps**.
+
+### Traps
+
+A trap is how the chip hands control to the kernel. Faults, `sys`, and (in user
+mode) interrupts in `kimask` all trap:
+
+1. `epc` = the instruction that faulted (for `sys`, the one after it; for an
+   interrupt, the one about to run, or the `wfi` the core was sleeping in).
+2. `cause` = the reason, `tval` = the address or instruction word.
+3. `PIE` = `IE`, `PU` = `U`; then `IE`, `U` are cleared and `T` is set.
+4. `pc` = `tvec`.
+
+| `cause` | Reason |
+|---|---|
+| 0, 1 | Interrupt (VBLANK, TIMER) from `kimask`, in user mode |
+| 16 | Illegal instruction |
+| 17 | Misaligned access |
+| 18 | Bus error |
+| 19 | Protection fault |
+| 20 | Privileged instruction (`halt`'s word is 0, so a kernel can treat it as "finished") |
+| 21 | `sys` |
+
+`iret` returns from a trap. A fault *inside* a trap handler (`T` set) can't be
+handled, so it stops the core.
+
+### User mode
+
+A kernel starts a program in user mode by setting `epc` to its entry point and
+`PU` in `status`, then running `iret`. In user mode:
+
+* Every fetch, load and store must fall entirely inside a protection region with
+  the right permission (read, write or execute). Device registers count: a
+  program can only reach the devices its regions cover.
+* `halt`, `iret`, and `csrr`/`csrw` of anything but `imask` and `ipend` are
+  privileged.
+* Interrupts in `kimask` trap to the kernel even though user code can't enable
+  interrupts, so the kernel always gets the core back (MaiaOS uses the timer to
+  watch for Esc). If the core was asleep in `wfi`, `epc` points at the `wfi`, so
+  after `iret` the program goes back to sleep and never notices.
+
+The blitter and sprites read RAM for their pictures wherever they're told, so a
+program could *read* memory through them, but they only ever *write* to the
+framebuffer. A kernel should keep `FB_BASE` out of a program's regions, as MaiaOS
+does, so it can't be pointed at other memory.
 
 ## 5. Interrupts
 
@@ -252,7 +311,7 @@ Device registers are 64-bit and are never cached.
 | Address | Name | Access | Behaviour |
 |---|---|---|---|
 | `0xF000_0000` | `CONSOLE_OUT` | write | The low byte is printed to the host's console |
-| `0xF000_0008` | `CORE1_START` | write | Wakes core 1 with `pc` set to the value written |
+| `0xF000_0008` | `CORE1_START` | write | (Re)starts core 1 at the value written, in kernel mode with `status`, `imask` and `kimask` cleared, whatever it was doing |
 | `0xF000_0010` | `TIMER_INTERVAL` | read/write | Fire TIMER every N ticks (0 = off). Writing restarts the count |
 | `0xF000_0018` | `RTC_SECONDS` | read | Real-time clock: local time in seconds since 1 January 1970. It counts chip time, starting from the host's clock at power-on |
 
@@ -498,13 +557,13 @@ Done:
 * The Maia console, Pong, and *Aethori: The Varek Assault*
 * Mouse, keyboard, real-time clock, disk, blitter text and clipping
 * Pleione, a compiled language, and MaiaOS, a desktop written in it
+* User mode, memory protection, traps and system calls; MaiaOS 2 runs Pong and
+  Aethori as protected programs
 
 Ideas for later:
 
 * A graphical debugger showing registers, caches and bus traffic live
 * Tilemaps for scrolling backgrounds
 * A threaded dual-core mode (faster, but no longer step-for-step repeatable)
-* Faults that call a handler instead of stopping the core
 * More games
-* MaiaOS 2: launching Pong and Aethori from the desktop, and user/kernel mode with
-  memory protection
+* Virtual memory (page tables), so programs needn't be assembled for a fixed address
